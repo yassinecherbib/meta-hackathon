@@ -108,7 +108,7 @@ a { color: var(--accent); }
 .nav-badge.hot { background: var(--accent); color: var(--accent-ink); }
 .nav-badge.bad { background: var(--bad); color: #fff; }
 .main { min-width: 0; padding: var(--s-5) 16px var(--s-6); transform-origin: 50% 0; transition: transform .5s cubic-bezier(.2,.7,.2,1); }
-.main-inner { max-width: 1280px; margin: 0 auto; display: grid; gap: var(--s-5); }
+.main-inner { max-width: 1280px; margin: 0 auto; display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--s-5); }
 .page-head { display: flex; align-items: flex-end; justify-content: space-between; gap: var(--s-4); flex-wrap: wrap; }
 .page-head-text { display: grid; gap: 6px; min-width: 0; }
 .page-head p { color: var(--muted); }
@@ -1588,7 +1588,7 @@ USER    <approved extraction JSON>`
     set("dLine", { x1: bx, y1: by, x2: bx + tx * dl, y2: by + ty * dl, opacity: b > 0 && Math.abs(om) > .05 ? 1 : 0 });
     set("dLab", { x: bx + tx * dl - 18, y: by + ty * dl - 8, opacity: b > 0 && Math.abs(om) > .05 ? 1 : 0 });
     const lt = r.lin[i], lx = G.px + G.R * Math.sin(lt), ly = G.py + G.R * Math.cos(lt);
-    set("linRod", { x2: lx, y2: ly }); set("linBob", { cx: lx, cy: ly }); set("linLab", { x: lx > G.px ? lx - bobR - 70 : lx + bobR + 6, y: ly - bobR - 6 });
+    set("linRod", { x2: lx, y2: ly }); set("linBob", { cx: lx, cy: ly }); set("linLab", { x: lx > G.px ? lx - bobR - 70 : lx + bobR + 6, y: ly - bobR - 6, opacity: Math.hypot(lx - bx, ly - by) > bobR * 2.5 ? 1 : 0 });
     const cl = document.getElementById("clockLab"); if (cl) cl.textContent = `T = ${fx(r.T, 3)} s`;
     const hud = document.getElementById("hud");
     if (hud) hud.innerHTML = `<span>t = ${fx(r.t[i], 2)} s</span><span><span class="v">θ</span> = ${fx(th * 180 / Math.PI, 1)}°</span><span><span class="v">ω</span> = ${fx(om, 2)} rad/s</span>`;
@@ -1627,9 +1627,9 @@ USER    <approved extraction JSON>`
       bands: [{ y0: 1 - eps, y1: 1 + eps, label: `claim: within ±${val("eps")}%`, legend: "claimed band" }],
       vmarks: va && va.th ? [{ x: va.th, label: `leaves the band at ${fx(va.th, 1)}°` }] : [],
       series: [{ name: "R1 exact", color: "var(--series-2)", pts: exact, width: 5, opacity: .45 }, { name: "D1 bench (±1σ)", color: "var(--series-3)", kind: "dots", pts: benchPts, err: benchPts.map(() => C.DATASETS.D1.sigma / (2 * Math.PI * Math.sqrt(1 / 9.80665))), r: 3.5 }, { name: "simulation", color: "var(--series-1)", kind: "both", pts: pts.map(p => [p.a, p.ratio]), r: 3.5 }] });
-    const resid = va ? chart("ch-res", { title: "Bench residuals, in σ", w: 380, h: 220, x: { label: "θ₀ (°)", range: xr, fmt: v => fx(v, 0) }, y: { label: "σ", range: [-3, 3], fmt: v => fx(v, 0) }, tipFmt: v => fx(v, 2) + " σ",
+    const resid = va ? chart("ch-res", { title: "Bench residuals, in σ", w: 580, h: 240, x: { label: "θ₀ (°)", range: xr, fmt: v => fx(v, 0) }, y: { label: "σ", range: [-3, 3], fmt: v => fx(v, 0) }, tipFmt: v => fx(v, 2) + " σ",
       bands: [{ y0: -2, y1: 2, legend: "±2σ" }], hmarks: [{ y: 0 }], series: [{ name: "(D1 − simulation) / σ", color: "var(--series-3)", kind: "dots", pts: va.bench.map(p => [p.a, p.z]) }] }) : "";
-    const solverErr = va ? chart("ch-err", { title: "Solver error against R1", w: 380, h: 220, x: { label: "θ₀ (°)", range: xr, fmt: v => fx(v, 0) }, y: { label: "relative error", fmt: v => sci(v) }, tipFmt: v => sci(v),
+    const solverErr = va ? chart("ch-err", { title: "Solver error against R1", w: 580, h: 240, x: { label: "θ₀ (°)", range: xr, fmt: v => fx(v, 0) }, y: { label: "relative error", fmt: v => sci(v) }, tipFmt: v => sci(v),
       series: [{ name: "(simulation − R1) / R1", color: "var(--series-1)", kind: "both", pts: pts.map(p => [p.a, p.err]) }] }) : "";
     const metrics = va ? `<div class="metrics" data-tour="metrics">
       <button class="metric ${va.refOk ? "ok" : "bad"}" data-trace="result:refErr"><span class="lab">Solver vs exact solution R1</span><span class="val">${sci(va.refErr)}</span><span class="note">max relative error · needs &lt; ${sci(va.refTol)}${va.drag ? " (R1 assumes b = 0)" : ""}</span></button>
