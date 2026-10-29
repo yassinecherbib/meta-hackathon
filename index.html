@@ -531,6 +531,432 @@ body.textonly .tour-bar { display: none; }
 
 <script>
 /*CORE-START*/
+/* ===================================================================================
+   CORE: expressions, units, the numerical solver, the guards, the recorded AI output
+   and the trusted datasets. No DOM access, so it also runs in Node (see test_core.cjs).
+   The language model never computes a number: it extracts variables and writes the
+   equations as JSON; everything below this line evaluates them deterministically.
+   =================================================================================== */
+const CORE = (() => {
+  "use strict";
+
+  /* ---------- expressions: tokenize → parse → AST ---------- */
+  const FUNCS = { sin: Math.sin, cos: Math.cos, tan: Math.tan, sqrt: Math.sqrt, exp: Math.exp, log: Math.log, abs: Math.abs, ellipK: k => ellipK(k) };
+  const CONSTS = { pi: Math.PI };
+  function tokenize(src) {
+    const toks = [];
+    let i = 0;
+    while (i < src.length) {
+      const c = src[i], rest = src.slice(i);
+      if (/\s/.test(c)) { i++; continue; }
+      const num = /^(\d+\.?\d*|\.\d+)(e[+-]?\d+)?/i.exec(rest);
+      if (num) { toks.push({ t: "num", v: parseFloat(num[0]), s: num[0] }); i += num[0].length; continue; }
+      const id = /^[A-Za-z_][A-Za-z_0-9]*/.exec(rest);
+      if (id) { toks.push({ t: "id", v: id[0] }); i += id[0].length; continue; }
+      if ("+-*/^(),".includes(c)) { toks.push({ t: c }); i++; continue; }
+      throw new Error(`Unexpected “${c}” at position ${i + 1}`);
+    }
+    return toks;
+  }
+  function parse(src) {
+    const toks = tokenize(String(src));
+    let p = 0;
+    const peek = t => toks[p] && toks[p].t === t;
+    const eat = t => { if (!peek(t)) throw new Error(`Expected “${t}”`); return toks[p++]; };
+    const expr = () => { let a = term(); while (peek("+") || peek("-")) { const op = toks[p++].t; a = { k: "bin", op, a, b: term() }; } return a; };
+    const term = () => { let a = unary(); while (peek("*") || peek("/")) { const op = toks[p++].t; a = { k: "bin", op, a, b: unary() }; } return a; };
+    const unary = () => { if (peek("-")) { p++; return { k: "neg", a: unary() }; } if (peek("+")) { p++; return unary(); } return power(); };
+    const power = () => { const a = primary(); if (peek("^")) { p++; return { k: "bin", op: "^", a, b: unary() }; } return a; };
+    function primary() {
+      const t = toks[p++];
+      if (!t) throw new Error("Unexpected end of expression");
+      if (t.t === "num") return { k: "num", v: t.v, s: t.s };
+      if (t.t === "id") {
+        if (peek("(")) {
+          p++;
+          const args = [expr()];
+          while (peek(",")) { p++; args.push(expr()); }
+          eat(")");
+          if (!FUNCS[t.v]) throw new Error(`Unknown function “${t.v}”`);
+          return { k: "call", f: t.v, args };
+        }
+        return { k: "var", n: t.v };
+      }
+      if (t.t === "(") { const e = expr(); eat(")"); return { k: "par", a: e }; }
+      throw new Error(`Unexpected “${t.t}”`);
+    }
+    const ast = expr();
+    if (p < toks.length) throw new Error(`Unexpected “${toks[p].v != null ? toks[p].v : toks[p].t}”`);
+    return ast;
+  }
+  function symbols(ast, out = new Set()) {
+    if (!ast) return out;
+    if (ast.k === "var" && !(ast.n in CONSTS)) out.add(ast.n);
+    ["a", "b"].forEach(k => ast[k] && symbols(ast[k], out));
+    (ast.args || []).forEach(x => symbols(x, out));
+    return out;
+  }
+  function compile(ast) {
+    switch (ast.k) {
+      case "num": { const v = ast.v; return () => v; }
+      case "var": { const n = ast.n; if (n in CONSTS) { const c = CONSTS[n]; return () => c; } return e => e[n]; }
+      case "par": return compile(ast.a);
+      case "neg": { const a = compile(ast.a); return e => -a(e); }
+      case "call": { const f = FUNCS[ast.f], as = ast.args.map(compile); return as.length === 1 ? (g => e => f(g(e)))(as[0]) : e => f(...as.map(g => g(e))); }
+      case "bin": {
+        const a = compile(ast.a), b = compile(ast.b);
+        switch (ast.op) {
+          case "+": return e => a(e) + b(e);
+          case "-": return e => a(e) - b(e);
+          case "*": return e => a(e) * b(e);
+          case "/": return e => a(e) / b(e);
+          case "^": return e => Math.pow(a(e), b(e));
+        }
+      }
+    }
+    throw new Error("Cannot compile node " + ast.k);
+  }
+  const evaluate = (src, env) => compile(parse(src))(env);
+
+  /* ---------- units and dimensions: [mass, length, time] ---------- */
+  const UNITS = {
+    "1": { d: [0, 0, 0], f: 1 }, "rad": { d: [0, 0, 0], f: 1 }, "deg": { d: [0, 0, 0], f: Math.PI / 180 }, "%": { d: [0, 0, 0], f: 0.01 },
+    "m": { d: [0, 1, 0], f: 1 }, "s": { d: [0, 0, 1], f: 1 }, "kg": { d: [1, 0, 0], f: 1 },
+    "m/s²": { d: [0, 1, -2], f: 1 }, "rad/s": { d: [0, 0, -1], f: 1 }, "kg/s": { d: [1, 0, -1], f: 1 }, "J": { d: [1, 2, -2], f: 1 }
+  };
+  const DIMLESS = [0, 0, 0];
+  const dimEq = (a, b) => a.every((x, i) => Math.abs(x - b[i]) < 1e-9);
+  const dimAdd = (a, b, s = 1) => a.map((x, i) => x + s * b[i]);
+  const dimScale = (a, k) => a.map(x => x * k);
+  const SUP = { "-": "⁻", "0": "⁰", "1": "¹", "2": "²", "3": "³", "4": "⁴", "5": "⁵", "6": "⁶", "7": "⁷", "8": "⁸", "9": "⁹", ".": "·" };
+  function dimStr(d) {
+    if (!d) return "?";
+    const parts = [["kg", d[0]], ["m", d[1]], ["s", d[2]]].filter(([, e]) => Math.abs(e) > 1e-9);
+    if (!parts.length) return "1";
+    return parts.map(([u, e]) => e === 1 ? u : u + String(+e.toFixed(2)).split("").map(c => SUP[c] || c).join("")).join("·");
+  }
+  // Dimension of an expression; `dimOf` maps symbol → dimension. Collects every inconsistency it meets.
+  function dims(ast, dimOf, errs = []) {
+    switch (ast.k) {
+      case "num": return DIMLESS;
+      case "var": {
+        if (ast.n in CONSTS) return DIMLESS;
+        const d = dimOf(ast.n);
+        if (!d) { errs.push(`“${ast.n}” is not defined`); return null; }
+        return d;
+      }
+      case "par": return dims(ast.a, dimOf, errs);
+      case "neg": return dims(ast.a, dimOf, errs);
+      case "call": {
+        const ds = ast.args.map(a => dims(a, dimOf, errs));
+        if (ast.f === "sqrt") return ds[0] && dimScale(ds[0], 0.5);
+        if (ast.f === "abs") return ds[0];
+        ds.forEach(d => { if (d && !dimEq(d, DIMLESS)) errs.push(`${ast.f}( ) needs a dimensionless argument, got ${dimStr(d)}`); });
+        return DIMLESS;
+      }
+      case "bin": {
+        const a = dims(ast.a, dimOf, errs), b = dims(ast.b, dimOf, errs);
+        if (ast.op === "+" || ast.op === "-") {
+          if (a && b && !dimEq(a, b)) { errs.push(`cannot ${ast.op === "+" ? "add" : "subtract"} ${dimStr(a)} and ${dimStr(b)}`); return a; }
+          return a || b;
+        }
+        if (ast.op === "*") return a && b && dimAdd(a, b);
+        if (ast.op === "/") return a && b && dimAdd(a, b, -1);
+        if (ast.op === "^") {
+          if (b && !dimEq(b, DIMLESS)) errs.push(`an exponent must be dimensionless, got ${dimStr(b)}`);
+          if (a && dimEq(a, DIMLESS)) return DIMLESS;
+          const s = symbols(ast.b);
+          if (s.size) { errs.push("a dimensional base needs a constant exponent"); return null; }
+          return a && dimScale(a, compile(ast.b)({}));
+        }
+      }
+    }
+    return null;
+  }
+
+  /* ---------- special functions ---------- */
+  function agm(a, b) { for (let i = 0; i < 40 && Math.abs(a - b) > 1e-16 * a; i++) [a, b] = [(a + b) / 2, Math.sqrt(a * b)]; return (a + b) / 2; }
+  // complete elliptic integral of the first kind, modulus k
+  const ellipK = k => Math.PI / (2 * agm(1, Math.sqrt(1 - k * k)));
+  const exactPeriodRatio = th0 => 2 * ellipK(Math.sin(th0 / 2)) / Math.PI; // T / T0, th0 in rad
+
+  /* ---------- model: variables + equations → a runnable system ---------- */
+  const varMap = ex => Object.fromEntries(ex.variables.map(v => [v.symbol, v]));
+  // SI values: the scientist's values × the unit factor (deg → rad, % → fraction)
+  function envOf(ex, vals) {
+    const env = {};
+    ex.variables.forEach(v => { const x = vals[v.symbol] != null ? vals[v.symbol] : v.value; if (x != null) env[v.symbol] = x * ((UNITS[v.unit] || UNITS["1"]).f); });
+    return env;
+  }
+  function compileModel(model, ex) {
+    const V = varMap(ex), state = model.equations.filter(e => e.kind === "ode").map(e => e.state);
+    const eq = model.equations.map(e => {
+      const out = Object.assign({}, e, { error: null });
+      try {
+        out.rhsAst = parse(e.rhs);
+        if (e.lhs) out.lhsAst = parse(e.lhs);
+      } catch (err) { out.error = err.message; }
+      return out;
+    });
+    const odes = eq.filter(e => e.kind === "ode" && !e.error);
+    const ics = Object.fromEntries(eq.filter(e => e.kind === "ic" && !e.error).map(e => [e.state, compile(e.rhsAst)]));
+    // definitions that use only parameters are computed once; the ones that use the state are observables
+    const defs = eq.filter(e => e.kind === "def" && !e.error);
+    const isObs = e => [...symbols(e.rhsAst)].some(s => state.includes(s) || s === "t");
+    return {
+      V, state, eq,
+      f: odes.map(e => compile(e.rhsAst)),
+      ics, params: defs.filter(e => !isObs(e)).map(e => ({ sym: e.lhs, f: compile(e.rhsAst) })),
+      observables: defs.filter(isObs).map(e => ({ sym: e.lhs, f: compile(e.rhsAst) })),
+      claim: eq.find(e => e.kind === "claim" && !e.error)
+    };
+  }
+  // RK4 with fixed step. Records every `every`-th sample and the upward zero crossings of `measure.of`
+  // (located inside the step by cubic Hermite interpolation, so the period is accurate to ~dt⁴).
+  function simulate(sys, env0, opt) {
+    const dt = opt.dt, n = sys.state.length, env = Object.assign({}, env0), every = opt.every || 10;
+    sys.params.forEach(p => { env[p.sym] = p.f(env); });
+    let y = sys.state.map(s => sys.ics[s] ? sys.ics[s](env) : 0), t = 0;
+    const deriv = (tt, yy) => { env.t = tt; for (let i = 0; i < n; i++) env[sys.state[i]] = yy[i]; return sys.f.map(g => g(env)); };
+    const mi = opt.measure ? sys.state.indexOf(opt.measure) : -1;
+    const out = { t: [], y: sys.state.map(() => []), obs: Object.fromEntries(sys.observables.map(o => [o.sym, []])), crossings: [], steps: 0, env };
+    const record = () => {
+      out.t.push(t); for (let i = 0; i < n; i++) out.y[i].push(y[i]);
+      deriv(t, y); sys.observables.forEach(o => out.obs[o.sym].push(o.f(env)));
+    };
+    record();
+    let k1 = deriv(t, y);
+    const steps = Math.ceil(opt.duration / dt);
+    for (let s = 1; s <= steps; s++) {
+      const y2 = y.map((v, i) => v + dt / 2 * k1[i]), k2 = deriv(t + dt / 2, y2);
+      const y3 = y.map((v, i) => v + dt / 2 * k2[i]), k3 = deriv(t + dt / 2, y3);
+      const y4 = y.map((v, i) => v + dt * k3[i]), k4 = deriv(t + dt, y4);
+      const yn = y.map((v, i) => v + dt / 6 * (k1[i] + 2 * k2[i] + 2 * k3[i] + k4[i]));
+      const kn = deriv(t + dt, yn);
+      if (!yn.every(Number.isFinite)) { out.diverged = true; break; }
+      if (mi >= 0 && y[mi] < 0 && yn[mi] >= 0) out.crossings.push(hermiteRoot(t, dt, y[mi], yn[mi], k1[mi], kn[mi]));
+      y = yn; k1 = kn; t = s * dt; out.steps = s;
+      if (s % every === 0) record();
+      if (opt.stopAfter && out.crossings.length >= opt.stopAfter) break;
+    }
+    out.period = out.crossings.length >= 2 ? out.crossings[1] - out.crossings[0] : NaN;
+    return out;
+  }
+  function hermiteRoot(t0, h, p0, p1, m0, m1) {
+    const H = s => { const s2 = s * s, s3 = s2 * s; return (2 * s3 - 3 * s2 + 1) * p0 + (s3 - 2 * s2 + s) * h * m0 + (-2 * s3 + 3 * s2) * p1 + (s3 - s2) * h * m1; };
+    let lo = 0, hi = 1;
+    for (let i = 0; i < 50; i++) { const mid = (lo + hi) / 2; if (H(mid) < 0) lo = mid; else hi = mid; }
+    return t0 + h * (lo + hi) / 2;
+  }
+  // the period for one release amplitude (deg): simulate until two upward crossings
+  function periodAt(sys, ex, vals, theta0deg, dt) {
+    const env = envOf(ex, Object.assign({}, vals, { theta0: theta0deg }));
+    const T0 = 2 * Math.PI * Math.sqrt(env.L / env.g);
+    const r = simulate(sys, env, { dt, duration: T0 * 12, every: 1e9, measure: "theta", stopAfter: 2 });
+    return { T: r.period, T0, steps: r.steps };
+  }
+  // where the claim |T/T0 − 1| ≤ ε stops holding, by bisection on the solver between two sweep points
+  function threshold(sys, ex, vals, lo, hi, dt) {
+    const eps = envOf(ex, vals).eps;
+    const fails = th => { const r = periodAt(sys, ex, vals, th, dt); return !(Math.abs(r.T / r.T0 - 1) <= eps); };
+    if (fails(lo) || !fails(hi)) return null;
+    for (let i = 0; i < 30; i++) { const mid = (lo + hi) / 2; if (fails(mid)) hi = mid; else lo = mid; }
+    return (lo + hi) / 2;
+  }
+
+  /* ---------- the deterministic guards on the AI's JSON ---------- */
+  const norm = s => String(s).replace(/\s+/g, " ").trim();
+  function guards(ex, model, hypText, vals) {
+    const V = varMap(ex), out = [];
+    const sys = compileModel(model, ex);
+    // G1 · every symbol is defined
+    const undef = [];
+    sys.eq.forEach(e => { if (e.error) undef.push(`${e.id}: ${e.error}`); else [...symbols(e.rhsAst), ...(e.lhsAst ? symbols(e.lhsAst) : []), ...(e.state ? [e.state] : []), ...(e.lhs && !e.lhsAst ? [e.lhs] : [])].forEach(s => { if (!V[s] && s !== "t") undef.push(`${e.id}: “${s}”`); }); });
+    out.push({ id: "G1", name: "Every symbol is defined", how: "Each symbol in each equation must be a variable in the extraction, with a unit and a definition.", ok: !undef.length, detail: undef.length ? "Undefined: " + undef.join(", ") : `${Object.keys(V).length} variables, ${sys.eq.length} equations, all symbols defined` });
+    // G2 · units are consistent
+    const dimOf = s => s === "t" ? [0, 0, 1] : V[s] && UNITS[V[s].unit] ? UNITS[V[s].unit].d : null;
+    const unitRows = [], unitErr = [];
+    sys.eq.filter(e => !e.error).forEach(e => {
+      const errs = [], r = dims(e.rhsAst, dimOf, errs);
+      let l = null;
+      if (e.kind === "ode") l = dimOf(e.state) && dimAdd(dimOf(e.state), [0, 0, 1], -1);
+      else if (e.kind === "ic") l = dimOf(e.state);
+      else if (e.lhsAst) l = dims(e.lhsAst, dimOf, errs);
+      else if (e.lhs) l = dimOf(e.lhs);
+      if (l && r && !dimEq(l, r) && !(e.kind === "ic" && e.rhs === "0")) errs.push(`left side is ${dimStr(l)}, right side is ${dimStr(r)}`);
+      unitRows.push({ id: e.id, lhs: dimStr(l), rhs: dimStr(r), ok: !errs.length, errs });
+      errs.forEach(x => unitErr.push(`${e.id}: ${x}`));
+    });
+    out.push({ id: "G2", name: "Units are consistent", how: "Dimensional analysis over every equation: both sides match, terms that are added match, sin/cos take dimensionless arguments.", ok: !unitErr.length, detail: unitErr.length ? unitErr.join("; ") : `${unitRows.length} equations dimensionally consistent`, rows: unitRows });
+    // G3 · every quote is verbatim in the hypothesis
+    const quotes = [];
+    ex.variables.forEach(v => v.source && v.source.quote && quotes.push([v.symbol, v.source.quote]));
+    ex.assumptions.forEach(a => a.quote && quotes.push([a.id, a.quote]));
+    if (ex.claim && ex.claim.quote) quotes.push(["claim", ex.claim.quote]);
+    const bad = quotes.filter(([, q]) => !norm(hypText).includes(norm(q)));
+    out.push({ id: "G3", name: "Every quote is verbatim", how: "Each “source” quote in the JSON must appear word for word in the hypothesis, so nothing is invented.", ok: !bad.length, detail: bad.length ? "Not in the hypothesis: " + bad.map(([k, q]) => `${k} “${q}”`).join(", ") : `${quotes.length} quotes found word for word` });
+    // G4 · values are in their physical range
+    const range = ex.variables.filter(v => v.range).filter(v => { const x = vals[v.symbol] != null ? vals[v.symbol] : v.value; return !(x >= v.range[0] && x <= v.range[1]); });
+    out.push({ id: "G4", name: "Values are physical", how: "Each value must lie in the range declared with it (lengths and masses positive, angles below 180°).", ok: !range.length, detail: range.length ? range.map(v => `${v.symbol} outside [${v.range.join(", ")}] ${v.unit}`).join("; ") : `${ex.variables.filter(v => v.range).length} values inside their ranges` });
+    // G5 · the solver has converged: halving dt must not move the result
+    const sv = model.solver, th = (model.sweep || {}).to || 60;
+    let g5 = { id: "G5", name: "The solver has converged", how: `Period at θ₀ = ${th}° computed with dt and dt/2; the difference must be below 10⁻⁶ (relative).`, ok: false, detail: "" };
+    let g6 = { id: "G6", name: "Energy is conserved", how: "Over the whole run, E + W (mechanical energy plus the work done by drag) must stay constant to 10⁻⁶ (relative).", ok: false, detail: "" };
+    if (out[0].ok && out[1].ok && out[3].ok) {
+      const a = periodAt(sys, ex, vals, th, sv.dt), b = periodAt(sys, ex, vals, th, sv.dt / 2), rel = Math.abs(a.T - b.T) / b.T;
+      g5.ok = rel < 1e-6; g5.detail = Number.isFinite(rel) ? `T(dt) = ${a.T.toFixed(9)} s, T(dt/2) = ${b.T.toFixed(9)} s, Δ = ${rel.toExponential(1)}` : "no full swing found";
+      const env = envOf(ex, Object.assign({}, vals, { theta0: th })), r = simulate(sys, env, { dt: sv.dt, duration: sv.duration, every: 10 });
+      const E = r.obs.E || [], W = r.y[sys.state.indexOf("W")] || [];
+      if (E.length && W.length) {
+        let drift = 0;
+        for (let i = 0; i < E.length; i++) drift = Math.max(drift, Math.abs(E[i] + W[i] - E[0] - W[0]));
+        const relE = drift / Math.abs(E[0]);
+        g6.ok = relE < 1e-6; g6.detail = `max |Δ(E + W)| / E₀ = ${relE.toExponential(1)} over ${sv.duration} s`;
+      } else { g6.skip = true; g6.detail = "No energy observable in this model"; }
+    } else { g5.skip = g6.skip = true; g5.detail = g6.detail = "Skipped until G1, G2 and G4 pass"; }
+    out.push(g5, g6);
+    return out;
+  }
+
+  /* ---------- SHA-256 (audit trail and run seal) ---------- */
+  function sha256(str) {
+    const K = [0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2];
+    const bytes = Array.from(unescape(encodeURIComponent(str)), c => c.charCodeAt(0)), bl = bytes.length * 8;
+    bytes.push(0x80); while (bytes.length % 64 !== 56) bytes.push(0);
+    for (let i = 7; i >= 0; i--) bytes.push(i > 3 ? 0 : (bl >>> (i * 8)) & 255);
+    let h = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+    const r = (x, n) => (x >>> n) | (x << (32 - n));
+    for (let o = 0; o < bytes.length; o += 64) {
+      const w = [];
+      for (let i = 0; i < 16; i++) w[i] = (bytes[o + 4 * i] << 24) | (bytes[o + 4 * i + 1] << 16) | (bytes[o + 4 * i + 2] << 8) | bytes[o + 4 * i + 3];
+      for (let i = 16; i < 64; i++) { const s0 = r(w[i - 15], 7) ^ r(w[i - 15], 18) ^ (w[i - 15] >>> 3), s1 = r(w[i - 2], 17) ^ r(w[i - 2], 19) ^ (w[i - 2] >>> 10); w[i] = (w[i - 16] + s0 + w[i - 7] + s1) | 0; }
+      let [a, b, c, d, e, f, g, hh] = h;
+      for (let i = 0; i < 64; i++) {
+        const t1 = (hh + (r(e, 6) ^ r(e, 11) ^ r(e, 25)) + ((e & f) ^ (~e & g)) + K[i] + w[i]) | 0, t2 = ((r(a, 2) ^ r(a, 13) ^ r(a, 22)) + ((a & b) ^ (a & c) ^ (b & c))) | 0;
+        hh = g; g = f; f = e; e = (d + t1) | 0; d = c; c = b; b = a; a = (t1 + t2) | 0;
+      }
+      h = h.map((x, i) => (x + [a, b, c, d, e, f, g, hh][i]) | 0);
+    }
+    return h.map(x => (x >>> 0).toString(16).padStart(8, "0")).join("");
+  }
+
+  /* ---------- the worked example: recorded AI output, in the JSON shapes of the backend ---------- */
+  const EXAMPLE_HYPOTHESIS = "Our low-cost seismometer uses a 1 m pendulum as its timing reference. Hypothesis: for any swing amplitude up to 60°, the pendulum's period stays within 1% of 2π√(L/g), so the firmware needs no amplitude correction.";
+  const EXTRACTION = {
+    schema: "prelab.extraction/0.1",
+    hypothesis_id: "H-2026-031",
+    field: "classical mechanics · oscillations",
+    system: "simple pendulum",
+    claim: {
+      statement: "The period T stays within ε of the small-angle period T0 for every release amplitude θ0 from 0° up to 60°.",
+      quantity: "T", prediction: "T0", tolerance: "eps",
+      domain: { variable: "theta0", min: 0, max: 60, unit: "deg" },
+      quote: "stays within 1% of 2π√(L/g)",
+      falsifiable: true
+    },
+    variables: [
+      { symbol: "t", name: "Time", role: "independent", unit: "s", definition: "Time since the bob was released.", source: { kind: "model", reason: "Every dynamic model needs a clock." } },
+      { symbol: "theta", name: "Angular displacement", role: "state", unit: "rad", definition: "Angle of the rod from the vertical, positive counter-clockwise.", source: { kind: "model", reason: "The single coordinate that fixes a pendulum's position." }, objects: ["rod", "arc", "bob"] },
+      { symbol: "omega", name: "Angular velocity", role: "state", unit: "rad/s", definition: "Rate of change of θ: how fast the rod turns.", source: { kind: "model", reason: "Second state variable of a second-order equation." }, objects: ["bob", "vel"] },
+      { symbol: "theta0", name: "Release amplitude", role: "swept", unit: "deg", value: 60, range: [0.1, 179], definition: "Angle from which the bob is released at rest. The claim is made for every value up to 60°, so it is swept.", source: { kind: "hypothesis", quote: "up to 60°" }, objects: ["ghost"] },
+      { symbol: "L", name: "Pendulum length", role: "parameter", unit: "m", value: 1, range: [0.01, 100], definition: "Distance from the pivot to the bob's centre of mass.", source: { kind: "hypothesis", quote: "1 m pendulum" }, objects: ["rod"] },
+      { symbol: "g", name: "Gravitational acceleration", role: "constant", unit: "m/s²", value: 9.80665, range: [1, 30], definition: "Acceleration of free fall, assumed uniform over the swing.", source: { kind: "constant", reason: "Standard gravity, 9.80665 m/s² (exact by definition, 3rd CGPM 1901). The hypothesis gives no location." }, objects: ["gvec"] },
+      { symbol: "m", name: "Bob mass", role: "parameter", unit: "kg", value: 0.2, range: [0.001, 100], definition: "Mass of the bob, treated as a point mass at the end of the rod.", source: { kind: "default", reason: "Not stated in the hypothesis. Without drag it cancels out of the motion; it only matters together with b." }, objects: ["bob", "gvec"] },
+      { symbol: "b", name: "Linear drag coefficient", role: "parameter", unit: "kg/s", value: 0, range: [0, 10], definition: "Air drag on the bob, modelled as a force −b·v against its velocity.", source: { kind: "default", reason: "Not stated. Assumption A4 sets it to 0; replace it with a ring-down measurement if you have one." }, objects: ["drag"] },
+      { symbol: "T", name: "Period", role: "measured", unit: "s", definition: "Time of one full swing, measured by the solver between two successive upward zero crossings of θ.", source: { kind: "hypothesis", quote: "period" }, objects: ["clock"] },
+      { symbol: "T0", name: "Small-angle period", role: "derived", unit: "s", definition: "The period the hypothesis predicts, 2π√(L/g). It is the prediction under test, not part of the model.", source: { kind: "hypothesis", quote: "2π√(L/g)" }, objects: ["linbob"] },
+      { symbol: "eps", name: "Tolerance", role: "parameter", unit: "%", value: 1, range: [0.001, 50], definition: "Largest allowed relative deviation of T from T0.", source: { kind: "hypothesis", quote: "within 1%" } },
+      { symbol: "E", name: "Mechanical energy", role: "derived", unit: "J", definition: "Kinetic plus potential energy of the bob. Used to check the solver.", source: { kind: "model", reason: "Conservation check (guard G6)." }, objects: ["bob"] },
+      { symbol: "W", name: "Work done by drag", role: "state", unit: "J", definition: "Energy removed by drag since release. E + W must stay constant.", source: { kind: "model", reason: "Makes the energy check valid with drag on." }, objects: ["drag"] }
+    ],
+    assumptions: [
+      { id: "A1", kind: "implicit", text: "The bob is a point mass on a rigid, massless rod.", why: "“2π√(L/g)” is the period of an ideal simple pendulum; a heavy rod or a large bob adds moment of inertia.", effect: "I = m·L²", vars: ["m", "L"], status: "accepted" },
+      { id: "A2", kind: "implicit", text: "Gravity is uniform and equal to standard gravity.", why: "The hypothesis names no location; g varies by ±0.3% over the Earth's surface, which cancels in T/T0.", effect: "g = 9.80665 m/s²", vars: ["g"], status: "accepted" },
+      { id: "A3", kind: "implicit", critical: true, text: "Small-angle approximation: sin θ ≈ θ.", why: "2π√(L/g) is exact only if sin θ ≈ θ. At 60°, sin θ = 0.866 while θ = 1.047 rad, 21% apart. The claim tests this approximation, so the simulation must not assume it.", effect: "The solver keeps the full sin θ; T0 is only the prediction under test.", vars: ["theta", "T0"], status: "under test" },
+      { id: "A4", kind: "implicit", text: "No friction at the pivot and no air drag.", why: "Not mentioned. Drag makes the swing die out but barely changes the period.", effect: "b = 0 kg/s (editable)", vars: ["b"], status: "accepted" },
+      { id: "A5", kind: "explicit", text: "The claim must hold for every amplitude from 0° up to 60°.", quote: "up to 60°", effect: "Sweep θ0 from 5° to 60°", vars: ["theta0"], status: "accepted" },
+      { id: "A6", kind: "explicit", text: "“Within 1%” means |T/T0 − 1| ≤ 1%.", quote: "within 1%", effect: "ε = 1%", vars: ["eps", "T", "T0"], status: "accepted" }
+    ],
+    open_questions: ["Is the rod's mass negligible compared with the bob's? (A1)", "Can a large quake push the pendulum past 60°? (A5)"],
+    confidence: 0.93
+  };
+  const MODEL = {
+    schema: "prelab.model/0.1",
+    system: "simple pendulum · nonlinear · linear drag",
+    equations: [
+      { id: "E1", kind: "ode", state: "theta", rhs: "omega", label: "Kinematics: ω is the rate of change of θ", steps: ["S3"], objects: ["bob"] },
+      { id: "E2", kind: "ode", state: "omega", rhs: "-(g/L)*sin(theta) - (b/m)*omega", label: "Newton's second law about the pivot: gravity's torque and the drag torque, divided by I = m·L²", steps: ["S3", "S4", "S5"], assumptions: ["A1", "A2", "A3", "A4"], objects: ["bob", "rod", "gvec", "drag"] },
+      { id: "E3", kind: "ic", state: "theta", rhs: "theta0", label: "Released at the amplitude θ0 …", steps: ["S7"], assumptions: ["A5"], objects: ["ghost"] },
+      { id: "E4", kind: "ic", state: "omega", rhs: "0", label: "… from rest", steps: ["S7"], objects: ["bob"] },
+      { id: "E5", kind: "def", lhs: "T0", rhs: "2*pi*sqrt(L/g)", label: "The hypothesis' prediction: the small-angle period", steps: ["S5"], assumptions: ["A3"], objects: ["linbob"], role: "prediction" },
+      { id: "E6", kind: "def", lhs: "E", rhs: "1/2*m*L^2*omega^2 + m*g*L*(1 - cos(theta))", label: "Mechanical energy, for the solver check", steps: ["S7"], objects: ["bob"] },
+      { id: "E7", kind: "ode", state: "W", rhs: "b*L^2*omega^2", label: "Power taken out by drag, for the solver check", steps: ["S7"], objects: ["drag"] },
+      { id: "E8", kind: "claim", lhs: "abs(T/T0 - 1)", op: "≤", rhs: "eps", label: "The claim under test", steps: ["S1"], assumptions: ["A6"], objects: ["clock"] }
+    ],
+    measure: { T: { method: "period", of: "theta", crossing: "up" } },
+    solver: { method: "RK4", dt: 0.001, duration: 20, sample_every: 10 },
+    sweep: { variable: "theta0", from: 5, to: 60, step: 2.5 },
+    validation: ["R1", "D1"]
+  };
+  const REASONING = {
+    schema: "prelab.reasoning/0.1",
+    steps: [
+      { id: "S1", kind: "read", title: "Read the claim", text: "The claim is about one measured quantity: the period {T} stays within {eps} = 1% of {T0} = 2π√(L/g) for every release amplitude {theta0} up to 60°. It can be proven false by a single amplitude, so the plan is to simulate {T}({theta0}) and compare it with {T0}.", eq: "E8" },
+      { id: "S2", kind: "read", title: "Identify the system", text: "A “1 m pendulum”: a bob of mass {m} on a rod of length {L}, swinging about a fixed pivot under gravity {g}. Its position is one angle {theta}; with the angular velocity {omega} that is the full state." },
+      { id: "S3", kind: "derive", title: "Torque about the pivot", text: "Gravity's tangential component is −{m}{g} sin {theta}, so its torque about the pivot is −{m}{g}{L} sin {theta}. With the moment of inertia I = {m}{L}² (point mass, A1) Newton's second law for rotation gives:", inline: { kind: "ode", state: "omega", rhs: "-(g/L)*sin(theta)" } },
+      { id: "S4", kind: "derive", title: "Add drag, so the model can be calibrated", text: "The hypothesis says nothing about friction (A4), so {b} = 0. I still add a linear drag force −{b}·v on the bob: its torque −{b}{L}²{omega}, divided by I, gives −({b}/{m}){omega}. With {b} = 0 the term vanishes and {m} cancels out of the motion.", eq: "E2" },
+      { id: "S5", kind: "flag", title: "The prediction hides an approximation", text: "{T0} = 2π√(L/g) is what this equation gives after replacing sin {theta} by {theta}. At 60° that replacement is 21% off (sin 60° = 0.866, 60° = 1.047 rad). If the solver linearised too, it would confirm the hypothesis by construction. So the solver keeps the full sin {theta}, and {T0} is only the prediction under test (A3).", eq: "E5" },
+      { id: "S6", kind: "check", title: "Check the units before solving", text: "Every term of E2 must be in s⁻²: ({g}/{L}) sin {theta} is m·s⁻² / m = s⁻², and ({b}/{m}){omega} is kg·s⁻¹ / kg · s⁻¹ = s⁻². The argument of sin is an angle, so dimensionless. The deterministic unit check below repeats this for every equation.", terminal: true },
+      { id: "S7", kind: "plan", title: "Plan the simulation", text: "Start from E3–E4 (released at {theta0}, at rest) and integrate E1–E2 with RK4, dt = 1 ms. Measure {T} between two upward zero crossings of {theta}. Sweep {theta0} from 5° to 60°. Check the solver two ways: halving dt must not move {T}, and {E} + {W} must stay constant (E6, E7)." },
+      { id: "S8", kind: "plan", title: "Expectation, before running", text: "The series expansion of the exact period gives {T} ≈ {T0}(1 + {theta0}²/16). For 1% that puts the limit near {theta0} ≈ 0.4 rad ≈ 23°, well below 60°. So I expect the claim to fail, but the solver decides, not this estimate.", inline: { kind: "def", lhs: "T", op: "≈", rhs: "T0*(1 + theta0^2/16)" } }
+    ]
+  };
+  const CHAT = [
+    { q: "Why not use the small-angle formula in the simulation?", keys: ["small", "formula", "linear", "approx"], a: "Because the claim is *about* that formula. {T0} = 2π√(L/g) comes from replacing sin {theta} by {theta} (A3). A solver that made the same replacement would give {T} = {T0} at every amplitude and confirm the hypothesis by construction. So E2 keeps the full sin {theta}, and {T0} only appears in E5 and E8, as the prediction being tested. [S5] [E2]" },
+    { q: "Does the mass of the bob matter?", keys: ["mass", "bob", "heavy"], a: "Only through drag. In E2 the mass appears once, in {b}/{m}: gravity's torque and the moment of inertia both scale with {m}, so it cancels. With {b} = 0 the period is the same for any bob; with drag, a heavier bob loses amplitude more slowly. [E2] [A1]" },
+    { q: "How do I know the solver is right?", keys: ["solver", "right", "trust", "accurate", "correct"], a: "Three independent checks. G5 halves the time step and the period must not move (below 10⁻⁶). G6 tracks {E} + {W}, which physics says is constant. And on Validate, every simulated period is compared with the exact closed-form solution R1, computed with elliptic integrals, not with the solver. [G5] [G6] [R1]" }
+  ];
+  // Trusted data. R1 is analytic; D1 is an illustrative bench dataset (labelled as such in the UI).
+  const DATASETS = {
+    R1: { id: "R1", kind: "reference", trust: "exact", name: "Exact solution (closed form)", formula: "T = 4√(L/g)·K(sin(θ0/2))", desc: "The exact period of the undamped pendulum, with K the complete elliptic integral of the first kind. Computed by the arithmetic–geometric mean, independently of the solver. Its values match the published tables (Abramowitz & Stegun, ch. 17). Assumes b = 0." },
+    D1: { id: "D1", kind: "measured", trust: "illustrative", name: "Bench measurements, 1.000 m pendulum", desc: "Photogate timing of a brass bob on a 1.000 m rod, released from rest; mean of 10 swings, ±0.004 s (1σ). Illustrative dataset for this demo.", L: 1.0, g: 9.80665, sigma: 0.004,
+      points: [[5, 2.0069], [10, 2.0118], [15, 2.0162], [20, 2.0205], [25, 2.0297], [30, 2.0431], [35, 2.0556], [40, 2.0679], [45, 2.0851], [50, 2.1081], [55, 2.1293], [60, 2.1519]] }
+  };
+
+  /* ---------- self-tests (run in the page and in Node) ---------- */
+  function selfTest() {
+    const T = [], ok = (name, pass, detail) => T.push({ name, ok: !!pass, detail });
+    const near = (a, b, tol) => Math.abs(a - b) <= tol;
+    ok("parse · 2π√(L/g) at L = 1 m", near(evaluate("2*pi*sqrt(L/g)", { L: 1, g: 9.80665 }), 2.0064092, 1e-6));
+    ok("parse · −x² binds as −(x²)", evaluate("-x^2", { x: 3 }) === -9);
+    ok("parse · rejects 2*(L", (() => { try { parse("2*(L"); return false; } catch (e) { return true; } })());
+    const D = { g: [0, 1, -2], L: [0, 1, 0], omega: [0, 0, -1], b: [1, 0, -1], m: [1, 0, 0], theta: [0, 0, 0] };
+    const e1 = []; dims(parse("-(g/L)*sin(theta) - (b/m)*omega"), s => D[s], e1);
+    ok("units · E2 is consistent", !e1.length, e1.join("; "));
+    const e2 = []; dims(parse("g/L + omega"), s => D[s], e2);
+    ok("units · s⁻² + s⁻¹ is caught", e2.length === 1);
+    const e3 = []; dims(parse("sin(L)"), s => D[s], e3);
+    ok("units · sin(length) is caught", e3.length === 1);
+    // Abramowitz & Stegun table 17.5, K(α) with k = sin α
+    [[10, 1.5828428043], [30, 1.6857503548], [45, 1.8540746773], [60, 2.1565156475]].forEach(([a, K]) => ok(`K(sin ${a}°) = ${K}`, near(ellipK(Math.sin(a * Math.PI / 180)), K, 1e-9)));
+    const sys = compileModel(MODEL, EXTRACTION), vals = Object.fromEntries(EXTRACTION.variables.filter(v => v.value != null).map(v => [v.symbol, v.value]));
+    [1, 30, 60, 90].forEach(a => { const r = periodAt(sys, EXTRACTION, vals, a, 0.001), ex = exactPeriodRatio(a * Math.PI / 180); ok(`solver · T/T0 at ${a}° matches the exact solution`, near(r.T / r.T0, ex, 1e-8), `${(r.T / r.T0).toFixed(9)} vs ${ex.toFixed(9)}`); });
+    const th = threshold(sys, EXTRACTION, vals, 5, 60, 0.001);
+    let lo = 5, hi = 60; for (let i = 0; i < 60; i++) { const mid = (lo + hi) / 2; if (exactPeriodRatio(mid * Math.PI / 180) - 1 > 0.01) hi = mid; else lo = mid; }
+    ok("solver · 1% limit matches the exact solution", th != null && near(th, lo, 1e-3), `${th && th.toFixed(4)}° vs ${lo.toFixed(4)}°`);
+    const G = guards(EXTRACTION, MODEL, EXAMPLE_HYPOTHESIS, Object.assign({}, vals, { b: 0.002, m: 0.5 }));
+    ok("guards · all six pass on the example (with drag)", G.every(g => g.ok), G.filter(g => !g.ok).map(g => g.id + ": " + g.detail).join("; "));
+    const G2 = guards(EXTRACTION, MODEL, EXAMPLE_HYPOTHESIS.replace("within 1%", "inside one percent"), vals);
+    ok("guards · a paraphrased quote fails G3", !G2.find(g => g.id === "G3").ok);
+    const bad = JSON.parse(JSON.stringify(MODEL)); bad.equations[1].rhs = "-(g/L)*sin(theta) - b*omega";
+    ok("guards · a unit slip in E2 fails G2", !guards(EXTRACTION, bad, EXAMPLE_HYPOTHESIS, vals).find(g => g.id === "G2").ok);
+    ok("sha256 · “abc”", sha256("abc") === "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    return T;
+  }
+
+  return { parse, symbols, compile, evaluate, dims, dimStr, UNITS, ellipK, exactPeriodRatio, envOf, varMap, compileModel, simulate, periodAt, threshold, guards, sha256, selfTest,
+    EXAMPLE_HYPOTHESIS, EXTRACTION, MODEL, REASONING, CHAT, DATASETS };
+})();
 /*CORE-END*/
 
 /*@@APP@@*/
