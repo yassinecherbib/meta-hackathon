@@ -959,7 +959,1094 @@ const CORE = (() => {
 })();
 /*CORE-END*/
 
-/*@@APP@@*/
+/* ===================================================================================
+   APP: screens, state and tracing. Every number on screen is computed from CORE.
+   The AI layer (AI.extract / AI.reason / AI.chat) returns the recorded JSON today;
+   a backend that returns the same shapes plugs in there without touching the screens.
+   =================================================================================== */
+const APP = (() => {
+  "use strict";
+  const C = CORE;
+  const $ = (s, r = document) => r.querySelector(s);
+  const esc = s => String(s == null ? "" : s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" }[c]));
+  const wait = ms => new Promise(r => setTimeout(r, ms));
+  const clone = o => JSON.parse(JSON.stringify(o));
+  const store = {
+    get(k, d) { try { const v = localStorage.getItem("prelab:" + k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } },
+    set(k, v) { try { localStorage.setItem("prelab:" + k, JSON.stringify(v)); } catch (e) { /* storage unavailable */ } }
+  };
+
+  /* ---------- symbols ---------- */
+  const SYM_HTML = { theta: "θ", omega: "ω", theta0: "θ<sub>0</sub>", T0: "T<sub>0</sub>", eps: "ε" };
+  const SYM_TXT = { theta: "θ", omega: "ω", theta0: "θ₀", T0: "T₀", eps: "ε" };
+  const symHtml = s => SYM_HTML[s] || esc(s);
+  const symTxt = s => SYM_TXT[s] || s;
+  // the 2D scene's objects; their variables come from the extraction ("objects" on each variable)
+  const OBJECTS = {
+    pivot: { name: "Pivot", desc: "Fixed point the rod turns about. θ is measured here, from the vertical." },
+    rod: { name: "Rod", desc: "Rigid, massless rod of length L (assumption A1)." },
+    bob: { name: "Bob", desc: "Point mass m at the end of the rod. Its position is θ, its speed L·ω." },
+    arc: { name: "Angle θ", desc: "Current angle of the rod from the vertical." },
+    ghost: { name: "Release position", desc: "Where the bob is released at rest: the amplitude θ₀." },
+    vel: { name: "Velocity arrow", desc: "Tangential velocity L·ω, drawn to scale (0.1 s of travel)." },
+    gvec: { name: "Gravity", desc: "Weight m·g, pulling straight down." },
+    drag: { name: "Drag force", desc: "Air drag −b·v against the velocity. Only drawn when b > 0." },
+    linbob: { name: "Small-angle prediction", desc: "Where the bob would be if the hypothesis' formula were exact: θ₀·cos(2πt/T₀). It drifts away from the real bob." },
+    clock: { name: "Period", desc: "The measured period T: the time between two upward zero crossings of θ." }
+  };
+
+  /* ---------- state ---------- */
+  const fresh = () => ({
+    hyp: "",
+    ex: null, jsonText: "", extracting: false,
+    vals: {}, edits: {}, approved: false,
+    model: null, cotN: 0, cotTyping: -1, cotText: "", deriving: false, eqEdits: {},
+    chat: [], chatBusy: false,
+    simRan: false, play: { on: false, t: 0, speed: 1, lin: true },
+    sweepCfg: { from: 5, to: 60, step: 2.5 }, sweepRan: false, sweepBusy: false, sweepPartial: null, sweepMs: 0,
+    revised: null, tableView: false,
+    log: []
+  });
+  const S = Object.assign({ theme: store.get("theme", "system"), screen: "overview", drawer: null }, fresh());
+  const V = () => S.ex ? C.varMap(S.ex) : {};
+  const val = s => { const v = V()[s]; return S.vals[s] != null ? S.vals[s] : v && v.value; };
+
+  /* ---------- formatting ---------- */
+  const SUPD = { "-": "⁻", "0": "⁰", "1": "¹", "2": "²", "3": "³", "4": "⁴", "5": "⁵", "6": "⁶", "7": "⁷", "8": "⁸", "9": "⁹" };
+  const fx = (x, d = 3) => Number.isFinite(x) ? x.toFixed(d) : "—";
+  const sci = x => { if (!Number.isFinite(x)) return "—"; if (x === 0) return "0"; const e = Math.floor(Math.log10(Math.abs(x))), m = x / Math.pow(10, e); return `${m.toFixed(1)}×10${String(e).split("").map(c => SUPD[c]).join("")}`; };
+  const num = x => Number.isFinite(x) ? String(+x.toPrecision(6)) : "—";
+  const pct = (x, d = 2) => Number.isFinite(x) ? `${x >= 0 ? "+" : "−"}${Math.abs(x * 100).toFixed(d)}%` : "—";
+  const clock = () => new Date().toTimeString().slice(0, 8);
+
+  /* ---------- audit trail (hash-chained) ---------- */
+  function log(actor, action, detail = "") {
+    const prev = S.log.length ? S.log[S.log.length - 1].hash : "0".repeat(64);
+    const entry = { t: clock(), actor, action, detail };
+    entry.hash = C.sha256(prev + JSON.stringify(entry));
+    S.log.push(entry);
+  }
+  function toast(msg) {
+    const el = document.createElement("div");
+    el.className = "toast"; el.textContent = msg;
+    $("#toasts").appendChild(el);
+    setTimeout(() => el.remove(), 2800);
+  }
+
+  /* ---------- icons ---------- */
+  const ICONS = {
+    home: '<path d="M3 11l9-7 9 7v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/>',
+    bulb: '<path d="M9 18h6M10 21h4M12 3a6 6 0 0 0-3.5 10.9c.6.5 1 1.2 1 2.1h5c0-.9.4-1.6 1-2.1A6 6 0 0 0 12 3z"/>',
+    braces: '<path d="M8 3H7a2 2 0 0 0-2 2v4a2 2 0 0 1-2 2 2 2 0 0 1 2 2v4a2 2 0 0 0 2 2h1M16 3h1a2 2 0 0 1 2 2v4a2 2 0 0 0 2 2 2 2 0 0 0-2 2v4a2 2 0 0 1-2 2h-1"/>',
+    sigma: '<path d="M18 5H6l6 7-6 7h12"/>',
+    play: '<path d="M7 4v16l13-8z"/>',
+    pause: '<path d="M7 4h4v16H7zM14 4h4v16h-4z"/>',
+    chart: '<path d="M3 3v18h18M7 15l4-5 3 3 5-7"/>',
+    check: '<path d="M4 12l5 5L20 6"/>',
+    report: '<path d="M6 3h9l5 5v13H6zM14 3v6h6M9 13h7M9 17h7"/>',
+    grid: '<path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"/>',
+    log: '<path d="M4 6h16M4 12h16M4 18h10"/>',
+    flask: '<path d="M9 3h6M10 3v6L4 19a1 1 0 0 0 .9 1.5h14.2A1 1 0 0 0 20 19l-6-10V3"/>',
+    sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>',
+    gear: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1A1.7 1.7 0 0 0 9 19.4a1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1A1.7 1.7 0 0 0 4.6 9a1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>',
+    reset: '<path d="M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5"/>',
+    copy: '<rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/>',
+    download: '<path d="M12 3v12M7 10l5 5 5-5M4 21h16"/>',
+    send: '<path d="M22 2L11 13M22 2l-7 20-4-9-9-4z"/>',
+    test: '<path d="M9 11l3 3 8-8M20 12v7a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h9"/>'
+  };
+  const ic = n => `<svg class="icon" viewBox="0 0 24 24" aria-hidden="true">${ICONS[n] || ""}</svg>`;
+  const pill = (t, c = "") => `<span class="pill ${c}">${t}</span>`;
+
+  /* ===================================================================================
+     AI LAYER (recorded). The prompts and schemas are shown to the scientist on screen.
+     =================================================================================== */
+  const PROMPTS = {
+    extract: `SYSTEM  You turn a scientific hypothesis into JSON (schema prelab.extraction/0.1).
+        List the claim, every variable (symbol, unit, role, definition, value, range, source) and
+        every assumption, explicit or implicit. Quote the hypothesis word for word in "quote".
+        Never compute a result. Flag any approximation the claim itself depends on.
+USER    <hypothesis text>`,
+    reason: `SYSTEM  Using the approved extraction, reason step by step (schema prelab.reasoning/0.1)
+        and write the governing equations as expressions over the declared symbols only
+        (schema prelab.model/0.1). Do not linearise anything the claim is testing.
+        Every equation names the steps, assumptions and scene objects it comes from.
+USER    <approved extraction JSON>`
+  };
+  async function stream(text, onText, ms) {
+    const chunk = Math.max(8, Math.ceil(text.length / (ms / 16)));
+    for (let i = chunk; i < text.length + chunk; i += chunk) { onText(text.slice(0, i)); await wait(16); }
+  }
+  const AI = {
+    mode: "recorded",
+    matches: text => /pendul/i.test(text),
+    async extract(text, onText) { await stream(JSON.stringify(C.EXTRACTION, null, 2), onText, 2200); return clone(C.EXTRACTION); },
+    async reason(onStep) {
+      for (let i = 0; i < C.REASONING.steps.length; i++) await onStep(i, C.REASONING.steps[i]);
+      return clone(C.MODEL);
+    },
+    async chat(q) {
+      await wait(500);
+      const lq = q.toLowerCase(), hit = C.CHAT.find(c => c.q === q) || C.CHAT.find(c => c.keys.some(k => lq.includes(k)));
+      return hit ? hit.a : "In recorded mode I can answer the suggested questions about this model. With the live backend connected, I answer any question with the extraction, the reasoning and the solver results as context.";
+    }
+  };
+
+  /* ===================================================================================
+     DERIVED DATA: compiled model, guards, simulation, sweep, validation (memoised)
+     =================================================================================== */
+  const memo = {};
+  function cached(name, key, fn) { if (memo[name] && memo[name].key === key) return memo[name].v; const v = fn(); memo[name] = { key, v }; return v; }
+  const modelKey = () => S.model ? JSON.stringify(S.model.equations.map(e => e.rhs + "|" + (e.lhs || ""))) : "";
+  const valsKey = () => JSON.stringify(S.vals);
+  const system = () => cached("sys", modelKey(), () => C.compileModel(S.model, S.ex));
+  const guards = () => S.model ? cached("guards", modelKey() + valsKey() + S.hypKey, () => C.guards(S.ex, S.model, S.hyp, S.vals)) : [];
+  const guardsOk = () => { const g = guards(); return g.length && g.every(x => x.ok || x.skip) && g.slice(0, 4).every(x => x.ok); };
+  const T0now = () => 2 * Math.PI * Math.sqrt(val("L") / val("g"));
+  function sim() {
+    if (!S.model || !S.simRan || !guardsOk()) return null;
+    return cached("sim", modelKey() + valsKey(), () => {
+      const sys = system(), env = C.envOf(S.ex, S.vals), sv = S.model.solver;
+      const t0 = performance.now();
+      const r = C.simulate(sys, env, { dt: sv.dt, duration: sv.duration, every: sv.sample_every, measure: "theta" });
+      const iTh = sys.state.indexOf("theta"), iOm = sys.state.indexOf("omega"), iW = sys.state.indexOf("W");
+      const th0 = env.theta0, T0 = r.env.T0, gam = env.b / env.m;
+      const lin = r.t.map(t => th0 * Math.cos(2 * Math.PI * t / T0) * Math.exp(-gam * t / 2));
+      return { t: r.t, theta: r.y[iTh], omega: r.y[iOm], W: r.y[iW] || r.t.map(() => 0), E: r.obs.E || r.t.map(() => 0), lin, T: r.period, T0, dtS: sv.dt * sv.sample_every, ms: performance.now() - t0, steps: r.steps, diverged: r.diverged };
+    });
+  }
+  function runSweep() {
+    const sys = system(), dt = S.model.solver.dt, cfg = S.sweepCfg, pts = [];
+    const t0 = performance.now();
+    for (let a = cfg.from; a <= cfg.to + 1e-9; a += cfg.step) pts.push(point(sys, a, dt));
+    const i = pts.findIndex(p => !p.holds);
+    let th = null, thNote = "";
+    if (i > 0) th = C.threshold(sys, S.ex, S.vals, pts[i - 1].a, pts[i].a, dt);
+    else if (i === 0) thNote = `fails at the first amplitude (${cfg.from}°)`;
+    const bench = C.DATASETS.D1, T0b = 2 * Math.PI * Math.sqrt(bench.L / bench.g), sig = bench.sigma / T0b;
+    const bp = bench.points.map(([a, T]) => { const s = point(sys, a, dt); const meas = T / T0b; return { a, T, meas, sim: s.ratio, z: (meas - s.ratio) / sig, sig }; });
+    const chi2 = bp.reduce((s, p) => s + p.z * p.z, 0) / bp.length;
+    return { pts, th, thNote, bench: bp, chi2, ms: performance.now() - t0 };
+  }
+  function point(sys, a, dt) {
+    const r = C.periodAt(sys, S.ex, S.vals, a, dt), ratio = r.T / r.T0, ref = C.exactPeriodRatio(a * Math.PI / 180), eps = val("eps") / 100;
+    return { a, T: r.T, T0: r.T0, ratio, ref, err: (ratio - ref) / ref, dev: ratio - 1, holds: Math.abs(ratio - 1) <= eps };
+  }
+  const sweep = () => S.sweepPartial || (S.model && S.sweepRan && guardsOk() ? cached("sweep", modelKey() + valsKey() + JSON.stringify(S.sweepCfg), runSweep) : null);
+  function validation() {
+    const sw = sweep(); if (!sw || S.sweepPartial) return null;
+    const eps = val("eps") / 100, drag = val("b") > 0;
+    const refErr = Math.max(...sw.pts.map(p => Math.abs(p.err)));
+    const refTol = drag ? 2e-3 : 1e-6;
+    const worst = sw.pts.reduce((w, p) => Math.abs(p.dev) > Math.abs(w.dev) ? p : w, sw.pts[0]);
+    const holds = sw.pts.every(p => p.holds);
+    const refOk = refErr < refTol, benchOk = sw.chi2 <= 2, modelOk = refOk && benchOk;
+    const verdict = !guardsOk() || !modelOk ? "inconclusive" : holds ? "supported" : "rejected";
+    const corr = Math.max(...sw.pts.map(p => Math.abs(p.ratio - (1 + Math.pow(p.a * Math.PI / 180, 2) / 16))));
+    return { eps, drag, refErr, refTol, refOk, benchOk, modelOk, worst, holds, verdict, th: sw.th, thNote: sw.thNote, chi2: sw.chi2, bench: sw.bench, pts: sw.pts, corr, within2: sw.bench.filter(p => Math.abs(p.z) <= 2).length };
+  }
+  const stage = () => !S.ex ? 1 : !S.approved ? 2 : !S.model ? 3 : !S.simRan ? 4 : !S.sweepRan ? 5 : 6;
+
+  /* ===================================================================================
+     RENDERING HELPERS: symbols, equations, JSON, charts
+     =================================================================================== */
+  const vspan = (n, extra = "") => {
+    if (n === "pi") return `<span class="c">π</span>`;
+    const def = n === "t" || V()[n];
+    return `<span class="v${def ? "" : " undef"}${extra}" data-var="${esc(n)}" data-trace="var:${esc(n)}" title="${esc(def && V()[n] ? V()[n].name : n === "t" ? "Time" : "Not defined")}">${symHtml(n)}</span>`;
+  };
+  const strip = a => a && a.k === "par" ? a.a : a;
+  const frac = (n, d) => `<span class="frac"><span>${n}</span><span>${d}</span></span>`;
+  const paren = h => `<span class="paren">(</span>${h}<span class="paren">)</span>`;
+  function ast2html(a) {
+    switch (a.k) {
+      case "num": return `<span>${esc(a.s)}</span>`;
+      case "var": return vspan(a.n);
+      case "par": return a.a.k === "bin" && a.a.op === "/" ? ast2html(a.a) : paren(ast2html(a.a));
+      case "neg": return `<span class="op">−</span>${ast2html(a.a)}`;
+      case "call": {
+        const arg = a.args[0];
+        if (a.f === "sqrt") return `<span class="sqrt"><span class="sym">√</span><span class="rad">${ast2html(strip(arg))}</span></span>`;
+        if (a.f === "abs") return `<span class="paren">|</span>${ast2html(strip(arg))}<span class="paren">|</span>`;
+        if (a.f === "ellipK") return `<span class="fn">K</span>${paren(ast2html(strip(arg)))}`;
+        const simple = arg.k === "var" || arg.k === "num";
+        return `<span class="fn">${a.f}</span>${simple ? "&#8201;" + ast2html(arg) : paren(ast2html(strip(arg)))}`;
+      }
+      case "bin": {
+        if (a.op === "/") return frac(ast2html(strip(a.a)), ast2html(strip(a.b)));
+        if (a.op === "^") return `${ast2html(a.a)}<sup>${ast2html(strip(a.b))}</sup>`;
+        if (a.op === "*") return ast2html(a.a) + (a.b.k === "num" ? '<span class="op">·</span>' : "&#8202;") + ast2html(a.b);
+        return `${ast2html(a.a)}<span class="op">${a.op === "-" ? "−" : "+"}</span>${ast2html(a.b)}`;
+      }
+    }
+    return "";
+  }
+  const exprHtml = src => { try { return ast2html(C.parse(src)); } catch (e) { return `<span class="v undef">${esc(src)}</span>`; } };
+  function eqHtml(e, cls = "") {
+    let l;
+    if (e.kind === "ode") l = frac(`<span class="d">d</span>${vspan(e.state)}`, `<span class="d">d</span>${vspan("t")}`);
+    else if (e.kind === "ic") l = `${vspan(e.state)}<span>(0)</span>`;
+    else l = /^[A-Za-z_]\w*$/.test(e.lhs) ? vspan(e.lhs) : exprHtml(e.lhs);
+    return `<span class="eq ${cls}">${l}<span class="op">${esc(e.op || "=")}</span>${exprHtml(e.rhs)}</span>`;
+  }
+  const eqVars = e => { const s = new Set(); try { C.symbols(C.parse(e.rhs), s); if (e.lhs) C.symbols(C.parse(e.lhs), s); } catch (x) { /* shown as an error */ } if (e.state) s.add(e.state); if (e.kind === "ode") s.add("t"); return [...s]; };
+  const eqById = id => S.model && S.model.equations.find(e => e.id === id);
+  const objVars = id => S.ex ? S.ex.variables.filter(v => (v.objects || []).includes(id)).map(v => v.symbol) : [];
+  // text with {sym} placeholders and [E2] / [A3] / [S5] / [G5] / [R1] references
+  const richText = t => esc(t)
+    .replace(/\{(\w+)\}/g, (m, s) => vspan(s))
+    .replace(/\*([^*]+)\*/g, "<em>$1</em>")
+    .replace(/\[([EASGRD]\d+)\]/g, (m, id) => `<button type="button" class="ref-chip" data-trace="${refKind(id)}:${id}">${id} ↗</button>`);
+  const refKind = id => ({ E: "eq", A: "asm", S: "step", G: "guard", R: "data", D: "data" }[id[0]]);
+
+  // JSON with each variable / assumption wrapped so hovering it traces to the rest of the page
+  function jsonHtml(o) {
+    const pad = n => "  ".repeat(n);
+    const lit = v => typeof v === "string" ? `<span class="s">${esc(JSON.stringify(v))}</span>` : typeof v === "number" ? `<span class="n">${v}</span>` : typeof v === "boolean" || v === null ? `<span class="b">${v}</span>` : "";
+    function pp(v, d, path) {
+      if (Array.isArray(v)) {
+        if (!v.length) return "[]";
+        if (v.every(x => typeof x !== "object" || x === null)) return `[${v.map(lit).join(", ")}]`;
+        return "[\n" + v.map((x, i) => pad(d + 1) + wrap(path + "." + i, x, pp(x, d + 1, path + "." + i))).join(",\n") + "\n" + pad(d) + "]";
+      }
+      if (v && typeof v === "object") {
+        const ks = Object.keys(v);
+        return "{\n" + ks.map(k => `${pad(d + 1)}<span class="k">"${esc(k)}"</span><span class="p">:</span> ${k === "value" && path.startsWith("variables.") && S.edits[v.symbol] ? `<span class="edited">${lit(v[k])}</span>` : pp(v[k], d + 1, path + "." + k)}`).join(",\n") + "\n" + pad(d) + "}";
+      }
+      return lit(v);
+    }
+    function wrap(path, x, html) {
+      if (/^variables\.\d+$/.test(path)) return `<span class="blk" data-var="${esc(x.symbol)}">${html}</span>`;
+      if (/^assumptions\.\d+$/.test(path)) return `<span class="blk" data-asm="${esc(x.id)}">${html}</span>`;
+      if (/^equations\.\d+$/.test(path)) return `<span class="blk" data-eq="${esc(x.id)}">${html}</span>`;
+      return html;
+    }
+    return pp(o, 0, "");
+  }
+  // the extraction as it stands now: the AI's JSON plus the scientist's edits, marked
+  function exNow() {
+    if (!S.ex) return null;
+    const o = clone(S.ex);
+    o.variables.forEach(v => { const e = S.edits[v.symbol]; if (e) { v.value = e.to; v.edited = { by: "scientist", from: e.from, reason: e.reason || undefined }; } });
+    if (S.approved) o.review = { status: "approved", by: "scientist", edits: Object.keys(S.edits).length };
+    return o;
+  }
+
+  /* ---------- charts (SVG, hover tooltips, time cursors) ---------- */
+  const CHARTS = {};
+  function ticks(min, max, n = 5) {
+    const span = max - min || 1, raw = span / n, mag = Math.pow(10, Math.floor(Math.log10(raw))), r = raw / mag;
+    const step = (r < 1.5 ? 1 : r < 3 ? 2 : r < 7 ? 5 : 10) * mag, out = [];
+    for (let v = Math.ceil(min / step) * step; v <= max + step * 1e-9; v += step) out.push(+v.toFixed(10));
+    return out;
+  }
+  function chart(id, o) {
+    const W = o.w || 560, H = o.h || 220, m = { l: 52, r: 14, t: 12, b: 36 };
+    const all = o.series.flatMap(s => s.pts);
+    let [x0, x1] = o.x.range || [Math.min(...all.map(p => p[0])), Math.max(...all.map(p => p[0]))];
+    let [y0, y1] = o.y.range || (() => { const ys = all.map(p => p[1]).concat((o.bands || []).flatMap(b => [b.y0, b.y1])); const lo = Math.min(...ys), hi = Math.max(...ys), pad = (hi - lo || Math.abs(hi) || 1) * .08; return [lo - pad, hi + pad]; })();
+    if (x1 === x0) x1 = x0 + 1; if (y1 === y0) y1 = y0 + 1;
+    const sx = x => m.l + (x - x0) / (x1 - x0) * (W - m.l - m.r), sy = y => H - m.b - (y - y0) / (y1 - y0) * (H - m.t - m.b);
+    CHARTS[id] = { o, sx, sy, W, H, m, x0, x1, y0, y1 };
+    const fX = o.x.fmt || (v => num(v)), fY = o.y.fmt || (v => num(v));
+    const yt = ticks(y0, y1, o.y.n || 4), xt = ticks(x0, x1, o.x.n || 6);
+    let g = "";
+    g += yt.map(v => `<line class="gridl" x1="${m.l}" x2="${W - m.r}" y1="${sy(v)}" y2="${sy(v)}"/><text class="tick" x="${m.l - 6}" y="${sy(v) + 3}" text-anchor="end">${esc(fY(v))}</text>`).join("");
+    g += xt.map(v => `<text class="tick" x="${sx(v)}" y="${H - m.b + 14}" text-anchor="middle">${esc(fX(v))}</text>`).join("");
+    g += (o.bands || []).map(b => `<rect x="${m.l}" width="${W - m.l - m.r}" y="${sy(Math.min(b.y1, y1))}" height="${Math.max(0, sy(Math.max(b.y0, y0)) - sy(Math.min(b.y1, y1)))}" fill="var(--band)"/>${b.label ? `<text class="tick" x="${W - m.r - 4}" y="${sy(Math.min(b.y1, y1)) + 11}" text-anchor="end" style="fill:var(--ok)">${esc(b.label)}</text>` : ""}`).join("");
+    g += (o.hmarks || []).map(h => `<line class="gridl" x1="${m.l}" x2="${W - m.r}" y1="${sy(h.y)}" y2="${sy(h.y)}" style="stroke:var(--line-strong);stroke-dasharray:4 4"/>`).join("");
+    g += `<line class="axis" x1="${m.l}" x2="${W - m.r}" y1="${H - m.b}" y2="${H - m.b}"/><line class="axis" x1="${m.l}" x2="${m.l}" y1="${m.t}" y2="${H - m.b}"/>`;
+    g += `<text class="alab ${o.x.math ? "m" : ""}" x="${(m.l + W - m.r) / 2}" y="${H - 4}" text-anchor="middle">${esc(o.x.label)}</text>`;
+    g += `<text class="alab ${o.y.math ? "m" : ""}" transform="translate(12 ${(m.t + H - m.b) / 2}) rotate(-90)" text-anchor="middle">${esc(o.y.label)}</text>`;
+    g += `<clipPath id="${id}-clip"><rect x="${m.l}" y="${m.t - 4}" width="${W - m.l - m.r}" height="${H - m.t - m.b + 8}"/></clipPath><g clip-path="url(#${id}-clip)">`;
+    o.series.forEach(s => {
+      const c = s.color;
+      if (s.kind !== "dots") {
+        const d = s.pts.filter(p => Number.isFinite(p[1])).map((p, i) => `${i ? "L" : "M"}${sx(p[0]).toFixed(1)} ${sy(p[1]).toFixed(1)}`).join("");
+        g += `<path class="series" d="${d}" style="stroke:${c};stroke-width:${s.width || 2}px;${s.dash ? "stroke-dasharray:6 5;" : ""}${s.opacity ? `opacity:${s.opacity};` : ""}"/>`;
+      }
+      if (s.kind === "dots" || s.kind === "both") {
+        if (s.err) g += s.pts.map((p, i) => { const e = s.err[i]; return `<path d="M${sx(p[0])} ${sy(p[1] - e)}V${sy(p[1] + e)}M${sx(p[0]) - 3} ${sy(p[1] - e)}h6M${sx(p[0]) - 3} ${sy(p[1] + e)}h6" style="stroke:${c};stroke-width:1.5px;fill:none"/>`; }).join("");
+        g += s.pts.filter(p => Number.isFinite(p[1])).map(p => `<circle cx="${sx(p[0])}" cy="${sy(p[1])}" r="${s.r || 4}" style="fill:${c};stroke:var(--surface);stroke-width:2px"/>`).join("");
+      }
+    });
+    g += "</g>";
+    g += (o.vmarks || []).map(v => v.x >= x0 && v.x <= x1 ? `<line class="mark-line" x1="${sx(v.x)}" x2="${sx(v.x)}" y1="${m.t}" y2="${H - m.b}"/><text class="mark-lab" x="${sx(v.x) + 4}" y="${m.t + 10}">${esc(v.label)}</text>` : "").join("");
+    if (o.cursor) g += `<line class="cursor" id="${id}-cur" x1="-10" x2="-10" y1="${m.t}" y2="${H - m.b}"/>`;
+    if (o.dot) g += `<circle id="${id}-dot" r="6" cx="-20" cy="-20" style="fill:var(--accent);stroke:var(--surface);stroke-width:2px"/>`;
+    g += `<rect class="hit" x="${m.l}" y="${m.t}" width="${W - m.l - m.r}" height="${H - m.t - m.b}"/>`;
+    const legend = o.series.filter(s => s.name).map(s => `<span><i class="${s.kind === "dots" ? "dot" : s.dash ? "dash" : ""}" style="background:${s.color};color:${s.color}"></i>${s.name}</span>`).join("") + (o.bands || []).filter(b => b.legend).map(b => `<span><i class="band"></i>${b.legend}</span>`).join("");
+    return `<div class="plot ${o.wide ? "wide" : ""}" ${o.attrs || ""}><div class="plot-head"><b>${o.title}</b>${o.series.length > 1 || (o.bands || []).some(b => b.legend) ? `<div class="legend">${legend}</div>` : ""}</div>
+      <div style="position:relative"><svg class="chart" id="${id}" data-chart="${id}" viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(o.title)}">${g}</svg><div class="tip" id="${id}-tip"></div></div></div>`;
+  }
+  function chartHover(e) {
+    const svg = e.target.closest && e.target.closest("svg.chart");
+    document.querySelectorAll(".tip.on").forEach(t => { if (!svg || t.id !== svg.id + "-tip") t.classList.remove("on"); });
+    if (!svg) return;
+    const c = CHARTS[svg.id]; if (!c) return;
+    const r = svg.getBoundingClientRect(), k = c.W / r.width, px = (e.clientX - r.left) * k, py = (e.clientY - r.top) * k;
+    const tip = document.getElementById(svg.id + "-tip");
+    if (px < c.m.l || px > c.W - c.m.r) { tip.classList.remove("on"); return; }
+    const xv = c.x0 + (px - c.m.l) / (c.W - c.m.l - c.m.r) * (c.x1 - c.x0), yv = c.y0 + (c.H - c.m.b - py) / (c.H - c.m.t - c.m.b) * (c.y1 - c.y0);
+    const fX = c.o.x.fmt || num, fY = c.o.tipFmt || c.o.y.fmt || num;
+    const rows = c.o.series.filter(s => s.name && s.pts.length).map(s => {
+      let best = s.pts[0], bd = Infinity;
+      s.pts.forEach(p => { const d = c.o.nearest === "xy" ? Math.hypot((p[0] - xv) / (c.x1 - c.x0), (p[1] - yv) / (c.y1 - c.y0)) : Math.abs(p[0] - xv); if (d < bd) { bd = d; best = p; } });
+      return { s, p: best };
+    });
+    if (!rows.length) return;
+    const xLab = c.o.nearest === "xy" ? "" : `${esc(c.o.x.label)} = ${esc(fX(rows[0].p[0]))}<br>`;
+    tip.innerHTML = xLab + rows.map(({ s, p }) => `<i style="background:${s.color}"></i>${esc(s.name)}: ${esc(c.o.nearest === "xy" ? `${fX(p[0])}, ${fY(p[1])}` : fY(p[1]))}`).join("<br>");
+    const left = (px / k) + 14, w = tip.offsetWidth;
+    tip.style.left = (left + w > r.width ? left - w - 28 : left) + "px";
+    tip.style.top = Math.max(0, (py / k) - 20) + "px";
+    tip.classList.add("on");
+  }
+
+  /* ===================================================================================
+     SCREENS
+     =================================================================================== */
+  const SCREENS = [
+    { id: "overview", group: "start", icon: "home", t: "Overview" },
+    { id: "hypothesis", group: "pipe", step: 1, icon: "bulb", t: "Hypothesis" },
+    { id: "extract", group: "pipe", step: 2, icon: "braces", t: "Variables & assumptions", badge: () => S.ex && !S.approved ? { n: S.ex.assumptions.filter(a => a.kind === "implicit").length, hot: true } : null },
+    { id: "model", group: "pipe", step: 3, icon: "sigma", t: "Equations & reasoning", badge: () => S.model && !guardsOk() ? { n: "!", bad: true } : null },
+    { id: "simulate", group: "pipe", step: 4, icon: "play", t: "Simulation" },
+    { id: "validate", group: "pipe", step: 5, icon: "chart", t: "Validation" },
+    { id: "report", group: "pipe", step: 6, icon: "report", t: "Verdict & report" },
+    { id: "trace", group: "evidence", icon: "grid", t: "Trace matrix" },
+    { id: "bundle", group: "evidence", icon: "braces", t: "Run bundle (JSON)" },
+    { id: "log", group: "evidence", icon: "log", t: "Audit trail", badge: () => S.log.length ? { n: S.log.length } : null },
+    { id: "tests", group: "evidence", icon: "test", t: "Solver self-tests" }
+  ];
+  const GROUPS = { start: "", pipe: "Pipeline", evidence: "Evidence" };
+  const head = (title, sub, actions = "") => `<div class="page-head"><div class="page-head-text"><span class="eyebrow">${S.ex ? esc(S.ex.hypothesis_id) + " · " + esc(S.ex.system) : "New hypothesis"}</span><h1>${title}</h1>${sub ? `<p>${sub}</p>` : ""}</div><div class="actions">${actions}</div></div>`;
+  const emptyState = (big, text, btn) => `<div class="panel"><div class="empty"><span class="big">${big}</span><p>${text}</p>${btn || ""}</div></div>`;
+  const goBtn = (screen, label, primary = true, attrs = "") => `<button class="btn ${primary ? "primary" : ""}" data-act="go" data-screen="${screen}" ${attrs}>${label}</button>`;
+
+  /* ---------- Overview ---------- */
+  const STAGES = [
+    ["hypothesis", "Hypothesis", "Write the claim in plain words, with its numbers.", "you"],
+    ["extract", "Variables & assumptions", "The AI structures it as JSON: claim, variables, units, assumptions.", "AI · JSON"],
+    ["model", "Equations & reasoning", "Chain of thought from variables to governing equations. Six guards check it.", "AI · CoT"],
+    ["simulate", "Simulation", "A numerical solver integrates the equations. 2D scene, live graphs.", "solver"],
+    ["validate", "Validation", "Compare with the exact solution and bench data. Find where the claim breaks.", "solver · data"],
+    ["report", "Verdict & report", "Supported or rejected, a revised hypothesis, a sealed run bundle.", "you"]
+  ];
+  function vOverview() {
+    const st = stage(), va = validation(), g = guards();
+    const tiles = [
+      { k: "Hypothesis", v: S.ex ? esc(S.ex.hypothesis_id) : "—", n: S.ex ? esc(S.ex.system) : "not written yet", c: S.ex ? "ok" : "", s: "hypothesis" },
+      { k: "Variables", v: S.ex ? `${S.ex.variables.length}` : "—", n: S.ex ? `${Object.keys(S.edits).length} edited · ${S.approved ? "approved" : "to review"}` : "after analysis", c: S.approved ? "ok" : S.ex ? "warn" : "", s: "extract" },
+      { k: "Guards", v: g.length ? `${g.filter(x => x.ok).length}<small>/${g.length}</small>` : "—", n: g.length ? (guardsOk() ? "all checks pass" : "a check fails") : "after the equations", c: g.length ? (guardsOk() ? "ok" : "bad") : "", s: "model" },
+      { k: "Solver", v: S.simRan ? "RK4" : "—", n: S.simRan ? `dt = ${S.model.solver.dt * 1000} ms · ${S.sweepRan ? sweep().pts.length + " runs swept" : "1 run"}` : "not run yet", c: S.simRan ? "ok" : "", s: "simulate" },
+      { k: "Verdict", v: va ? va.verdict : "—", n: va ? (va.th ? `claim holds up to ${fx(va.th, 1)}°` : va.holds ? "holds on the whole domain" : va.thNote) : "after validation", c: va ? (va.verdict === "supported" ? "ok" : va.verdict === "rejected" ? "bad" : "warn") : "", s: "report" }
+    ];
+    const attn = [];
+    if (!S.ex) attn.push(["Write or load a hypothesis to start.", "hypothesis", "Start"]);
+    else if (!S.approved) attn.push([`Review ${S.ex.assumptions.filter(a => a.kind === "implicit").length} implicit assumptions and approve the extraction.`, "extract", "Review"]);
+    else if (!S.model) attn.push(["Let the AI derive the equations from the approved variables.", "model", "Derive"]);
+    else if (!guardsOk()) attn.push(["A guard fails: fix the equation before simulating.", "model", "Fix"]);
+    else if (!S.simRan) attn.push(["Run the simulation.", "simulate", "Run"]);
+    else if (!S.sweepRan) attn.push(["Validate against trusted data and sweep the amplitude.", "validate", "Validate"]);
+    else attn.push([`Verdict: ${va.verdict}. Read the report and the revised hypothesis.`, "report", "Open"]);
+    if (S.ex) S.ex.assumptions.filter(a => a.critical).forEach(a => attn.push([`${a.id} is the assumption under test: ${esc(a.text)}`, "extract", "See"]));
+    return `${head("Overview", "From a hypothesis to a verdict before the experiment: every variable defined, every equation traced, every number computed by a solver.", `<button class="btn" data-act="tour">${ic("play")} Guided demo</button>${goBtn("hypothesis", S.ex ? "Open the hypothesis →" : "Start with a hypothesis →")}`)}
+      <div class="pipe" data-tour="pipeline">${STAGES.map(([id, t, d, tag], i) => `<button class="pipe-step ${i + 1 < st ? "done" : i + 1 === st ? "now" : ""}" data-act="go" data-screen="${id}"><span class="row between"><span class="n">${i + 1 < st ? "✓" : i + 1}</span><span class="tag">${tag}</span></span><b>${t}</b><span class="d">${d}</span></button>`).join("")}</div>
+      <div class="ov-dash stack" style="gap:var(--s-4)">
+        <div class="ov-status">${tiles.map(t => `<button class="ov-tile ${t.c}" data-act="go" data-screen="${t.s}"><span class="ov-label">${t.k}</span><span class="ov-value">${t.v}</span><span class="ov-note">${t.n}</span></button>`).join("")}</div>
+        <div class="grid-2">
+          <div class="panel"><div class="panel-head"><h3>Needs your attention</h3></div><div class="panel-body flush">${attn.map(([t, s, b]) => `<div class="attn"><span>${t}</span><button class="btn sm" data-act="go" data-screen="${s}">${b} →</button></div>`).join("")}</div></div>
+          <div class="panel"><div class="panel-head"><h3>Activity</h3>${goBtn("log", "Audit trail →", false, 'style="font-size:var(--fs-xs);padding:4px 9px"')}</div><div class="panel-body flush">${S.log.length ? S.log.slice(-6).reverse().map(l => `<div class="log-item"><span class="t">${l.t}</span><span><b>${esc(l.actor)}</b> · ${esc(l.action)}</span></div>`).join("") : `<div class="empty" style="padding:24px">Nothing yet.</div>`}</div></div>
+        </div>
+      </div>`;
+  }
+
+  /* ---------- 1 · Hypothesis ---------- */
+  function vHypothesis() {
+    const done = !!S.ex;
+    return `${head("Hypothesis", "Write it the way you would tell a colleague: the system, the claim, and the numbers that make it testable.", done ? goBtn("extract", "Variables & assumptions →") : "")}
+      <div class="split">
+        <div class="panel" data-tour="hypinput"><div class="panel-head"><h3>${ic("bulb")} Your hypothesis</h3>${done ? pill("✓ analysed", "ok") : ""}</div>
+          <div class="panel-body">
+            <textarea id="hypText" class="textarea hyp-box" rows="6" placeholder="e.g. For any swing amplitude up to 60°, a 1 m pendulum's period stays within 1% of 2π√(L/g)." ${done ? "readonly" : ""}>${esc(S.hyp)}</textarea>
+            <div class="row between"><div class="chips">${done ? "" : `<button class="chip" data-act="hypExample">Example: pendulum timing reference</button>`}</div>
+              <div class="row">${done ? `<button class="btn" data-act="newHyp">${ic("reset")} New hypothesis</button>` : `<button class="btn primary" data-act="analyze" id="analyzeBtn" ${S.extracting ? "disabled" : ""}>${ic("braces")} ${S.extracting ? "Analysing…" : "Analyse"}</button>`}</div></div>
+          </div></div>
+        <div class="stack">
+          <div class="panel"><div class="panel-head"><h3>What makes a hypothesis simulable</h3></div><div class="panel-body" style="font-size:var(--fs-sm)">
+            <div class="callout"><b>One measurable quantity</b>The period, a temperature, a yield. It is what the solver will compute.</div>
+            <div class="callout"><b>A domain</b>“up to 60°”, “between 20 and 80 °C”. The solver sweeps it.</div>
+            <div class="callout"><b>A tolerance</b>“within 1%”. Without it, nothing can fail.</div>
+            <div class="callout accent"><b>Assumptions can stay implicit</b>The AI lists the ones you did not write down, and flags the one your claim depends on.</div>
+          </div></div>
+          <details class="panel"><summary class="panel-head" style="cursor:pointer"><h3>What is sent to the model</h3>${pill("prelab.extraction/0.1", "info")}</summary><div class="panel-body"><pre class="term">${esc(PROMPTS.extract)}</pre><p class="muted small">AI mode: ${AI.mode}. The answer is checked by deterministic guards before anything is computed.</p></div></details>
+        </div>
+      </div>`;
+  }
+
+  /* ---------- 2 · Variables & assumptions ---------- */
+  function hypMarked() {
+    let h = esc(S.hyp);
+    const marks = [];
+    S.ex.variables.forEach(v => v.source && v.source.quote && marks.push({ q: v.source.quote, attr: `data-var="${esc(v.symbol)}" data-trace="var:${esc(v.symbol)}"` }));
+    S.ex.assumptions.forEach(a => a.quote && marks.push({ q: a.quote, attr: `data-asm="${a.id}" data-trace="asm:${a.id}"` }));
+    // longest first so “2π√(L/g)” inside the claim quote keeps its own mark
+    const used = new Set();
+    marks.sort((a, b) => b.q.length - a.q.length).forEach(m => { const q = esc(m.q); if (used.has(q)) return; const i = h.indexOf(q); if (i < 0 || /<[^>]*$/.test(h.slice(0, i))) return; used.add(q); h = h.slice(0, i) + `<mark ${m.attr}>${q}</mark>` + h.slice(i + q.length); });
+    return h;
+  }
+  function valInput(v, cls = "") {
+    if (v.value == null) {
+      const shown = v.symbol === "T0" ? fx(T0now(), 4) : v.symbol === "T" && sim() ? fx(sim().T, 4) : null;
+      return `<span class="muted small">${shown != null ? `<span class="mono">${shown}</span> ${esc(v.unit)} · computed` : "computed"}</span>`;
+    }
+    return `<input class="input num ${S.edits[v.symbol] ? "changed" : ""} ${cls}" data-input="val" data-sym="${esc(v.symbol)}" id="val-${esc(v.symbol)}" value="${esc(val(v.symbol))}" inputmode="decimal" aria-label="${esc(v.name)}"><span class="muted small" style="width:34px">${esc(v.unit)}</span>`;
+  }
+  const SRC_LABEL = { hypothesis: ["from your text", "warn"], constant: ["standard constant", "info"], default: ["AI default", "accent"], model: ["model variable", ""] };
+  function vExtract() {
+    if (!S.ex && !S.extracting) return head("Variables & assumptions", "") + emptyState("No hypothesis yet", "Write or load one, then press Analyse.", goBtn("hypothesis", "Go to the hypothesis →"));
+    const ex = S.ex;
+    const right = `<div class="panel" data-tour="json" style="position:sticky;top:calc(var(--bar-h) + 16px)"><div class="panel-head"><h3>${ic("braces")} Extraction JSON</h3><div class="row">${pill("prelab.extraction/0.1", "info")}${ex ? `<button class="btn sm" data-act="copyJson">${ic("copy")} Copy</button>` : ""}</div></div>
+        <div class="panel-body"><pre class="json ${S.extracting ? "typing" : ""}" id="jsonView">${S.extracting ? esc(S.jsonText) : jsonHtml(exNow())}</pre>
+        <p class="muted small">Semi-deterministic: a fixed schema, every value with a unit and a source, every quote checked word for word (guard G3). Your edits are marked.</p></div></div>`;
+    if (!ex) return head("Variables & assumptions", "The AI is reading the hypothesis…") + `<div class="split"><div class="panel"><div class="empty"><span class="big">Reading the hypothesis…</span><p>Identifying the claim, the variables with their units, and the assumptions.</p></div></div>${right}</div>`;
+    const c = ex.claim;
+    const actions = S.approved ? goBtn("model", "Equations & reasoning →") : `<button class="btn primary" data-act="approve" data-tour="approve">${ic("check")} Approve${Object.keys(S.edits).length ? ` with ${Object.keys(S.edits).length} edit${Object.keys(S.edits).length > 1 ? "s" : ""}` : ""}</button>`;
+    return `${head("Variables & assumptions", "The AI's reading of your hypothesis. Hover anything to see where it comes from, edit any value, then approve.", actions)}
+      <div class="panel"><div class="panel-body">
+        <div class="hyp-quote" data-tour="hypquote">${hypMarked()}</div>
+        <div class="claim">
+          <div><span class="field-label">Measured quantity</span><b>${vspan(c.quantity)} · ${esc(V()[c.quantity].name)}</b></div>
+          <div><span class="field-label">Prediction under test</span><b>${eqHtml(eqLike("T0"), "sm")}</b></div>
+          <div><span class="field-label">Tolerance</span><b>${vspan(c.tolerance)} = ${esc(val(c.tolerance))}%</b></div>
+          <div><span class="field-label">Domain</span><b>${vspan(c.domain.variable)} from ${c.domain.min}° to ${c.domain.max}°</b></div>
+        </div>
+      </div></div>
+      <div class="split">
+        <div class="stack">
+          <div class="panel" data-tour="vars"><div class="panel-head"><h3>Variables ${pill(ex.variables.length)}</h3><span class="muted small">Every symbol has a definition and a unit</span></div>
+            <div class="panel-body flush tbl-wrap"><table class="tbl"><thead><tr><th>Symbol</th><th>Name and definition</th><th>Role</th><th class="r">Value</th></tr></thead><tbody>
+            ${ex.variables.map(v => `<tr class="var-row ${S.edits[v.symbol] ? "edited" : ""}" data-var="${esc(v.symbol)}" data-trace="var:${esc(v.symbol)}">
+              <td><span class="var-sym">${symHtml(v.symbol)}</span></td>
+              <td><b>${esc(v.name)}</b> <span class="muted small">· ${esc(v.unit)}</span><div class="muted small">${esc(v.definition)}</div><div style="margin-top:4px">${pill(SRC_LABEL[v.source.kind][0], SRC_LABEL[v.source.kind][1])}${S.edits[v.symbol] ? " " + pill(`edited · was ${num(S.edits[v.symbol].from)}`, "warn") : ""}</div></td>
+              <td><span class="role ${v.role === "independent" ? "" : v.role}">${esc(v.role)}</span></td>
+              <td><div class="val-cell">${valInput(v)}</div></td></tr>`).join("")}
+            </tbody></table></div></div>
+          <div class="panel" data-tour="assumptions"><div class="panel-head"><h3>Assumptions ${pill(ex.assumptions.length)}</h3><span class="muted small">${ex.assumptions.filter(a => a.kind === "implicit").length} you did not write down</span></div>
+            <div class="panel-body flush">${ex.assumptions.map(a => `<div class="assume ${a.kind}" data-asm="${a.id}" data-trace="asm:${a.id}" ${a.critical ? 'data-tour="a3"' : ""}><span class="id">${a.id}</span>
+              <div><b>${esc(a.text)}</b><div class="why">${esc(a.why || "")}${a.quote ? ` From your text: “${esc(a.quote)}”.` : ""}</div><div class="why">→ ${esc(a.effect)}</div></div>
+              <div class="stack" style="gap:4px;justify-items:end">${pill(a.kind, a.kind === "implicit" ? "warn" : "")}${a.critical ? pill("under test", "bad") : ""}</div></div>`).join("")}</div></div>
+          <div class="callout info"><b>Open questions for you</b>${ex.open_questions.map(q => `<span>• ${esc(q)}</span>`).join("")}</div>
+        </div>
+        ${right}
+      </div>`;
+  }
+  const eqLike = sym => S.model ? (S.model.equations.find(e => e.lhs === sym) || { kind: "def", lhs: sym, rhs: "2*pi*sqrt(L/g)" }) : { kind: "def", lhs: sym, rhs: "2*pi*sqrt(L/g)" };
+
+  /* ---------- 3 · Equations & reasoning ---------- */
+  const COT_IC = { read: "R", derive: "∂", flag: "!", check: "✓", plan: "P" };
+  function cotStep(s, i) {
+    const shown = i < S.cotN, typing = i === S.cotTyping;
+    if (!shown && !typing) return `<div class="cot-step pending ${s.kind}"><span class="cot-ic">${COT_IC[s.kind]}</span><div class="cot-body"><div class="cot-title">${esc(s.title)}</div></div></div>`;
+    const text = typing ? esc(S.cotText) : richText(s.text);
+    let extra = "";
+    if (!typing) {
+      if (s.eq && eqById(s.eq)) extra += `<div class="cot-eq" data-eq="${s.eq}" data-trace="eq:${s.eq}" style="cursor:pointer">${eqHtml(eqById(s.eq))} <span class="ref-chip">${s.eq}</span></div>`;
+      if (s.inline) extra += `<div class="cot-eq">${eqHtml(s.inline)}</div>`;
+      if (s.terminal) extra += terminalUnits();
+    }
+    return `<div class="cot-step ${s.kind} ${typing ? "typing" : ""}" id="cot-${s.id}" data-step="${s.id}"><span class="cot-ic">${COT_IC[s.kind]}</span><div class="cot-body"><div class="cot-title"><span class="mono muted small">${s.id}</span> ${esc(s.title)}${s.kind === "flag" ? pill("assumption under test", "warn") : ""}</div><div class="cot-text">${text}</div>${extra}</div></div>`;
+  }
+  function terminalUnits() {
+    const g = guards().find(x => x.id === "G2");
+    if (!g || !g.rows) return "";
+    return `<pre class="term"><span class="pr">$</span> prelab check-units model.json\n${g.rows.map(r => `${r.id.padEnd(4)}${r.lhs.padStart(10)}  =  ${r.rhs.padEnd(10)} ${r.ok ? '<span class="okc">✓</span>' : `<span class="bad">✕ ${esc(r.errs.join("; "))}</span>`}`).join("\n")}\n${g.ok ? '<span class="okc">all equations dimensionally consistent</span>' : '<span class="bad">unit error: simulation blocked</span>'}</pre>`;
+  }
+  function guardList() {
+    const g = guards();
+    return `<div class="panel" data-tour="guards"><div class="panel-head"><h3>${ic("check")} Guards</h3>${pill(`${g.filter(x => x.ok).length}/${g.length} pass`, guardsOk() ? "ok" : "bad")}</div><div class="panel-body flush guards">
+      ${g.map(x => `<div class="guard ${x.ok ? "pass" : x.skip ? "skip" : "fail"}" data-trace="guard:${x.id}" style="cursor:pointer"><span class="gi">${x.ok ? "✓" : x.skip ? "–" : "✕"}</span><div><b>${x.id} · ${esc(x.name)}</b><div class="how">${esc(x.how)}</div><div class="det">${esc(x.detail)}</div></div><span></span></div>`).join("")}
+      </div></div>`;
+  }
+  function vModel() {
+    if (!S.approved || !S.ex) return head("Equations & reasoning", "") + emptyState("Approve the variables first", "The equations are derived from the approved extraction only.", goBtn("extract", "Variables & assumptions →"));
+    const steps = C.REASONING.steps;
+    if (!S.model && !S.deriving) return `${head("Equations & reasoning", "The AI reasons from the approved variables and assumptions to the governing equations. You see every step.")}
+      <div class="panel" data-tour="derive"><div class="empty"><span class="big">Ready to derive the model</span><p>${S.ex.variables.length} approved variables and ${S.ex.assumptions.length} assumptions go to the model, nothing else.</p><button class="btn primary" data-act="derive">${ic("sigma")} Derive equations</button></div></div>
+      <details class="panel"><summary class="panel-head" style="cursor:pointer"><h3>What is sent to the model</h3>${pill("prelab.reasoning/0.1 + prelab.model/0.1", "info")}</summary><div class="panel-body"><pre class="term">${esc(PROMPTS.reason)}</pre><pre class="json">${jsonHtml(exNow())}</pre></div></details>`;
+    const eqs = S.model ? S.model.equations : [];
+    const sysC = S.model ? system() : null;
+    const eqPanel = `<div class="panel" data-tour="equations"><div class="panel-head"><h3>${ic("sigma")} Equations ${pill(eqs.length)}</h3><span class="muted small">Click a symbol or an equation to trace it</span></div>
+      <div class="panel-body flush eq-list">${eqs.length ? eqs.map(e => { const err = sysC.eq.find(x => x.id === e.id).error, ge = (guards().find(x => x.id === "G2").rows || []).find(r => r.id === e.id); const bad = err || (ge && !ge.ok);
+        return `<div class="eq-card ${bad ? "bad" : ""}" data-eq="${e.id}" data-trace="eq:${e.id}"><span class="id">${e.id}</span><div style="min-width:0">${eqHtml(e)}<div class="lbl">${esc(e.label)}${S.eqEdits[e.id] ? " · " + pill("edited by you", "warn") : ""}${bad ? ` · <span style="color:var(--bad)">${esc(err || ge.errs.join("; "))}</span>` : ""}</div></div>${pill(e.role === "prediction" ? "prediction" : e.kind === "ode" ? "dynamics" : e.kind === "ic" ? "initial" : e.kind === "claim" ? "claim" : "check", e.role === "prediction" ? "warn" : e.kind === "claim" ? "bad" : e.kind === "ode" ? "info" : "")}</div>`; }).join("") : `<div class="empty">Equations appear as the reasoning reaches them.</div>`}</div></div>`;
+    return `${head("Equations & reasoning", "The chain of thought, step by step, and the equations it produced. Deterministic guards check them before the solver runs.", S.model ? (guardsOk() ? goBtn("simulate", "Simulation →") : pill("fix the failing guard to continue", "bad")) : `<button class="btn" disabled>Reasoning…</button>`)}
+      <div class="split">
+        <div class="panel" data-tour="cot"><div class="panel-head"><h3>Chain of thought</h3>${pill("prelab.reasoning/0.1", "info")}</div><div class="panel-body"><div class="cot">${steps.map(cotStep).join("")}</div></div></div>
+        <div class="stack">${eqPanel}${S.model ? guardList() : ""}
+          ${S.model ? `<details class="panel"><summary class="panel-head" style="cursor:pointer"><h3>${ic("braces")} Model JSON</h3>${pill("prelab.model/0.1", "info")}</summary><div class="panel-body"><pre class="json">${jsonHtml(S.model)}</pre></div></details>` : ""}
+        </div>
+      </div>
+      ${S.model ? chatPanel() : ""}`;
+  }
+  function chatPanel() {
+    return `<div class="chat" data-tour="chat"><div class="chat-head"><span class="who">AI</span><div class="stack" style="gap:0"><b>Ask about this model</b><span class="muted small">Answers cite the steps, equations and checks they rely on</span></div></div>
+      <div class="chat-log" id="chatLog">${S.chat.length ? S.chat.map(m => `<div class="chat-msg ${m.who}">${m.who === "ai" ? '<span class="who">AI</span>' : ""}<div class="txt ${m.busy ? "typing" : ""}">${m.busy ? "" : m.who === "ai" ? `<p>${richText(m.text)}</p>` : esc(m.text)}</div>${m.who === "you" ? '<span class="who">YOU</span>' : ""}</div>`).join("")
+        : `<div class="chips">${C.CHAT.map(c => `<button class="chip" data-act="chatAsk" data-q="${esc(c.q)}">${esc(c.q)}</button>`).join("")}</div>`}</div>
+      <form class="chat-form" data-act-form="chat"><input class="input" id="chatInput" placeholder="Ask why…" autocomplete="off"><button class="btn primary" type="submit" data-act="chatSend">${ic("send")} Ask</button></form></div>`;
+  }
+
+  /* ---------- 4 · Simulation ---------- */
+  const SLIDERS = [["theta0", 1, 170, 1], ["L", 0.1, 5, 0.05], ["m", 0.05, 5, 0.05], ["b", 0, 0.5, 0.002]];
+  function vSimulate() {
+    if (!S.model) return head("Simulation", "") + emptyState("No model yet", "Derive the equations first.", goBtn("model", "Equations & reasoning →"));
+    if (!guardsOk()) return head("Simulation", "") + emptyState("Simulation blocked", "A guard fails. The solver only runs on equations that pass every check.", goBtn("model", "See the guards →"));
+    const r = sim();
+    const ctrl = `<div class="panel" data-tour="sliders"><div class="panel-head"><h3>Inputs</h3><span class="muted small">Same values as the variables table, edits flow everywhere</span></div><div class="panel-body sliders">
+      ${SLIDERS.map(([s, lo, hi, st]) => { const v = V()[s]; return `<div class="slider" data-var="${s}"><span class="var-sym" data-var="${s}" data-trace="var:${s}" style="cursor:pointer">${symHtml(s)}</span><input type="range" min="${lo}" max="${hi}" step="${st}" value="${val(s)}" data-live="val" data-sym="${s}" aria-label="${esc(v.name)}"><div class="row" style="flex-wrap:nowrap;gap:4px"><input class="input num ${S.edits[s] ? "changed" : ""}" data-input="val" data-sym="${s}" value="${esc(val(s))}"><span class="muted small">${esc(v.unit)}</span></div></div>`; }).join("")}
+      </div></div>`;
+    if (!r) return `${head("Simulation", "The solver integrates E1–E2 with the approved values. The language model is not involved from here on.")}
+      <div class="sim-grid"><div class="panel" data-tour="runsim"><div class="empty"><span class="big">Ready to simulate</span><p>RK4, dt = ${S.model.solver.dt * 1000} ms, ${S.model.solver.duration} s from θ₀ = ${val("theta0")}°.</p><button class="btn primary" data-act="runSim">${ic("play")} Run simulation</button></div></div>${ctrl}</div>`;
+    const plots = `<div class="plots" data-tour="plots">
+      ${chart("ch-theta", { title: "Angle over time: full model vs the hypothesis' formula", wide: true, h: 210, w: 720, cursor: true, x: { label: "t (s)", fmt: v => num(v) }, y: { label: "θ (°)", fmt: v => fx(v, 0) }, tipFmt: v => fx(v, 2) + "°",
+        series: [{ name: "θ, full nonlinear model (E2)", color: "var(--series-1)", pts: thin(r.t, r.theta.map(x => x * 180 / Math.PI)) }, { name: "small-angle prediction", color: "var(--series-2)", dash: true, pts: thin(r.t, r.lin.map(x => x * 180 / Math.PI)) }], attrs: 'data-var="theta T0"' })}
+      ${chart("ch-phase", { title: "Phase portrait", h: 230, w: 360, dot: true, nearest: "xy", x: { label: "θ (°)", fmt: v => fx(v, 0) }, y: { label: "ω (rad/s)", fmt: v => fx(v, 1) }, tipFmt: v => fx(v, 3),
+        series: [{ name: "(θ, ω)", color: "var(--series-1)", pts: thin(r.theta.map(x => x * 180 / Math.PI), r.omega) }], attrs: 'data-var="theta omega"' })}
+      ${chart("ch-energy", { title: "Energy check (G6)", h: 230, w: 360, cursor: true, x: { label: "t (s)" }, y: { label: "J", fmt: v => fx(v, 2) }, tipFmt: v => v.toFixed(6) + " J",
+        series: [{ name: "E", color: "var(--series-1)", pts: thin(r.t, r.E) }, { name: "W (drag)", color: "var(--series-2)", pts: thin(r.t, r.W) }, { name: "E + W", color: "var(--series-3)", dash: true, pts: thin(r.t, r.E.map((e, i) => e + r.W[i])) }], attrs: 'data-var="E W"' })}
+    </div>`;
+    const ro = [["t", "t", "s"], ["theta", "θ", "°"], ["omega", "ω", "rad/s"], ["T", "T", "s"]];
+    return `${head("Simulation", "The solver integrates E1–E2 with the approved values. The language model is not involved from here on.", `<span class="muted small">RK4 · ${r.steps.toLocaleString("en")} steps · ${fx(r.ms, 1)} ms</span>${goBtn("validate", "Validation →")}`)}
+      <div class="sim-grid">
+        <div class="stack">
+          <div class="scene-wrap" data-tour="scene">${sceneSvg()}
+            <div class="scene-hud" id="hud"></div>
+            <div class="scene-ctrl"><button class="btn sm primary" data-act="playToggle" id="playBtn">${ic(S.play.on ? "pause" : "play")} ${S.play.on ? "Pause" : "Play"}</button>
+              <input type="range" id="scrub" min="0" max="${S.model.solver.duration}" step="0.01" value="${S.play.t}" data-live="scrub" aria-label="Time">
+              <select class="select" id="speed" data-input="speed" style="width:auto;padding:4px 8px">${[0.25, 0.5, 1, 2].map(s => `<option value="${s}" ${S.play.speed === s ? "selected" : ""}>${s}×</option>`).join("")}</select>
+              <label class="row small" style="gap:4px;cursor:pointer"><input type="checkbox" data-input="lin" ${S.play.lin ? "checked" : ""}> small-angle ghost</label></div>
+          </div>
+          <div class="readouts">${ro.map(([k, l, u]) => `<div class="readout" data-var="${k}" ${k !== "t" ? `data-trace="var:${k}"` : ""}><span class="k">${l} <span class="muted small" style="font-style:normal">${u}</span></span><span class="val" id="ro-${k}">—</span></div>`).join("")}</div>
+          ${ctrl}
+        </div>
+        <div class="stack">
+          <div class="callout ${Math.abs(r.T / r.T0 - 1) <= val("eps") / 100 ? "ok" : "bad"}" data-trace="var:T"><b>At θ₀ = ${val("theta0")}°: T = ${fx(r.T, 4)} s, T/T₀ = ${fx(r.T / r.T0, 4)} (${pct(r.T / r.T0 - 1)})</b><span>The hypothesis allows ±${val("eps")}%. ${Math.abs(r.T / r.T0 - 1) <= val("eps") / 100 ? "Inside the tolerance at this amplitude." : "Outside the tolerance at this amplitude: the dashed prediction runs ahead of the real swing."}</span></div>
+          ${plots}
+        </div>
+      </div>`;
+  }
+  const thin = (xs, ys, n = 900) => { const k = Math.max(1, Math.floor(xs.length / n)), out = []; for (let i = 0; i < xs.length; i += k) out.push([xs[i], ys[i]]); return out; };
+  // the 2D scene: every object carries the variables it shows, so tracing works both ways
+  const SC = { W: 480, H: 400 };
+  function sceneGeom() {
+    const th0 = Math.abs(val("theta0")) * Math.PI / 180, big = th0 > Math.PI / 2;
+    return big ? { px: 240, py: 200, R: 150 } : { px: 240, py: 54, R: 250 };
+  }
+  function sceneSvg() {
+    const G = sceneGeom(), th0 = val("theta0") * Math.PI / 180, bobR = Math.max(8, Math.min(24, 13 * Math.cbrt(val("m") / 0.2)));
+    const gx = G.px + G.R * Math.sin(th0), gy = G.py + G.R * Math.cos(th0);
+    const o = (id, inner) => `<g class="obj" id="obj-${id}" data-obj="${id}" data-var="${objVars(id).join(" ")}" data-trace="obj:${id}">${inner}</g>`;
+    const hatch = Array.from({ length: 9 }, (_, i) => `<line x1="${G.px - 44 + i * 11}" y1="${G.py - 8}" x2="${G.px - 36 + i * 11}" y2="${G.py - 16}" stroke="var(--line-strong)" stroke-width="1.5"/>`).join("");
+    const swing = `<path d="M${G.px + G.R * Math.sin(-th0)} ${G.py + G.R * Math.cos(-th0)} A${G.R} ${G.R} 0 ${th0 > Math.PI / 2 ? 1 : 0} 0 ${gx} ${gy}" fill="none" stroke="var(--line)" stroke-width="1.5" stroke-dasharray="2 5"/>`;
+    return `<svg class="scene" id="scene" viewBox="0 0 ${SC.W} ${SC.H}" role="img" aria-label="Pendulum simulation">
+      <defs><marker id="ah" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="context-stroke"/></marker></defs>
+      <line x1="${G.px - 50}" x2="${G.px + 50}" y1="${G.py - 8}" y2="${G.py - 8}" stroke="var(--line-strong)" stroke-width="2"/>${hatch}
+      <line x1="${G.px}" y1="${G.py}" x2="${G.px}" y2="${G.py + G.R + 30}" stroke="var(--line-strong)" stroke-width="1" stroke-dasharray="4 4"/>
+      ${swing}
+      ${o("ghost", `<line class="stroke" x1="${G.px}" y1="${G.py}" x2="${gx}" y2="${gy}" stroke="var(--muted)" stroke-width="1.5" stroke-dasharray="5 4"/><circle class="stroke" cx="${gx}" cy="${gy}" r="${bobR}" fill="none" stroke="var(--muted)" stroke-width="1.5" stroke-dasharray="3 3"/><text x="${gx + (th0 >= 0 ? bobR + 6 : -bobR - 40)}" y="${gy - bobR}">θ₀ = ${val("theta0")}°</text>`)}
+      ${o("arc", `<path id="arcPath" class="stroke" d="" fill="none" stroke="var(--warn)" stroke-width="2.5"/><text id="arcLab" x="0" y="0">θ</text>`)}
+      ${o("linbob", `<g id="linG" style="display:${S.play.lin ? "" : "none"}"><line id="linRod" class="stroke" x1="${G.px}" y1="${G.py}" x2="${G.px}" y2="${G.py + G.R}" stroke="var(--series-2)" stroke-width="1.5" stroke-dasharray="6 5"/><circle id="linBob" class="stroke" cx="${G.px}" cy="${G.py + G.R}" r="${bobR}" fill="none" stroke="var(--series-2)" stroke-width="2" stroke-dasharray="4 3"/><text id="linLab" class="lab" x="0" y="0">small-angle</text></g>`)}
+      ${o("rod", `<line id="rodLine" class="stroke" x1="${G.px}" y1="${G.py}" x2="${G.px}" y2="${G.py + G.R}" stroke="var(--fg-2)" stroke-width="3" stroke-linecap="round"/><text id="rodLab" x="0" y="0">L</text>`)}
+      ${o("pivot", `<circle cx="${G.px}" cy="${G.py}" r="6" class="fillable" fill="var(--fg-2)"/>`)}
+      ${o("gvec", `<line id="gLine" class="stroke" x1="0" y1="0" x2="0" y2="0" stroke="var(--info)" stroke-width="2" marker-end="url(#ah)"/><text id="gLab" x="0" y="0">mg</text>`)}
+      ${o("drag", `<line id="dLine" class="stroke" x1="0" y1="0" x2="0" y2="0" stroke="var(--bad)" stroke-width="2" marker-end="url(#ah)"/><text id="dLab" x="0" y="0">bv</text>`)}
+      ${o("vel", `<line id="vLine" class="stroke" x1="0" y1="0" x2="0" y2="0" stroke="var(--ok)" stroke-width="2.5" marker-end="url(#ah)"/><text id="vLab" x="0" y="0">Lω</text>`)}
+      ${o("bob", `<circle id="bobC" class="fillable" cx="${G.px}" cy="${G.py + G.R}" r="${bobR}" fill="var(--accent)" stroke="var(--surface)" stroke-width="2"/><text id="bobLab" class="lab" x="0" y="0">m = ${val("m")} kg</text>`)}
+      ${o("clock", `<g transform="translate(${SC.W - 118} ${SC.H - 44})"><rect width="106" height="32" rx="8" fill="var(--surface-2)" stroke="var(--line)"/><text x="10" y="21" id="clockLab">T = —</text></g>`)}
+      <text class="lab" x="${G.px + 56}" y="${G.py - 14}">pivot</text>
+    </svg>`;
+  }
+  function frame() {
+    const r = sim(); if (!r || S.screen !== "simulate" || !$("#scene")) return;
+    const n = r.t.length, i = Math.max(0, Math.min(n - 1, Math.round(S.play.t / r.dtS))), th = r.theta[i], om = r.omega[i], G = sceneGeom();
+    const bx = G.px + G.R * Math.sin(th), by = G.py + G.R * Math.cos(th), bobR = +$("#bobC").getAttribute("r");
+    const set = (id, a) => { const el = document.getElementById(id); if (el) for (const k in a) el.setAttribute(k, a[k]); };
+    set("rodLine", { x2: bx, y2: by }); set("bobC", { cx: bx, cy: by });
+    set("rodLab", { x: G.px + G.R * .5 * Math.sin(th) + 10, y: G.py + G.R * .5 * Math.cos(th) });
+    set("bobLab", { x: bx + bobR + 8, y: by + bobR + 12 });
+    const ar = 58, ex = G.px + ar * Math.sin(th), ey = G.py + ar * Math.cos(th);
+    set("arcPath", { d: Math.abs(th) < 1e-3 ? "" : `M${G.px} ${G.py + ar} A${ar} ${ar} 0 ${Math.abs(th) > Math.PI ? 1 : 0} ${th > 0 ? 0 : 1} ${ex} ${ey}` });
+    set("arcLab", { x: G.px + (ar + 14) * Math.sin(th / 2) - 4, y: G.py + (ar + 14) * Math.cos(th / 2) + 4 });
+    // velocity: tangential, L·ω, drawn as 0.1 s of travel at the scene's scale
+    const pxPerM = G.R / val("L"), vlen = val("L") * om * pxPerM * 0.1, tx = Math.cos(th), ty = -Math.sin(th);
+    set("vLine", { x1: bx, y1: by, x2: bx + tx * vlen, y2: by + ty * vlen, opacity: Math.abs(vlen) > 4 ? 1 : 0 });
+    set("vLab", { x: bx + tx * vlen * 1.05 + 6, y: by + ty * vlen * 1.05 - 6, opacity: Math.abs(vlen) > 4 ? 1 : 0 });
+    const glen = 46 * val("g") / 9.80665;
+    set("gLine", { x1: bx, y1: by + bobR, x2: bx, y2: by + bobR + glen }); set("gLab", { x: bx + 6, y: by + bobR + glen });
+    const b = val("b"), dl = b > 0 ? -Math.sign(om) * Math.min(56, 8 + Math.abs(om) * b / val("m") * 600) : 0;
+    set("dLine", { x1: bx, y1: by, x2: bx + tx * dl, y2: by + ty * dl, opacity: b > 0 && Math.abs(om) > .05 ? 1 : 0 });
+    set("dLab", { x: bx + tx * dl - 18, y: by + ty * dl - 8, opacity: b > 0 && Math.abs(om) > .05 ? 1 : 0 });
+    const lt = r.lin[i], lx = G.px + G.R * Math.sin(lt), ly = G.py + G.R * Math.cos(lt);
+    set("linRod", { x2: lx, y2: ly }); set("linBob", { cx: lx, cy: ly }); set("linLab", { x: lx - 30, y: ly - bobR - 6 });
+    const cl = document.getElementById("clockLab"); if (cl) cl.textContent = `T = ${fx(r.T, 3)} s`;
+    const hud = document.getElementById("hud");
+    if (hud) hud.innerHTML = `<span>t = ${fx(r.t[i], 2)} s</span><span><span class="v">θ</span> = ${fx(th * 180 / Math.PI, 1)}°</span><span><span class="v">ω</span> = ${fx(om, 2)} rad/s</span>`;
+    const ro = { t: fx(r.t[i], 2), theta: fx(th * 180 / Math.PI, 1), omega: fx(om, 2), T: fx(r.T, 4) };
+    for (const k in ro) { const el = document.getElementById("ro-" + k); if (el) el.textContent = ro[k]; }
+    ["ch-theta", "ch-energy"].forEach(id => { const c = CHARTS[id], cur = document.getElementById(id + "-cur"); if (c && cur) { const x = c.sx(r.t[i]); cur.setAttribute("x1", x); cur.setAttribute("x2", x); } });
+    const pc = CHARTS["ch-phase"], dot = document.getElementById("ch-phase-dot");
+    if (pc && dot) { dot.setAttribute("cx", pc.sx(th * 180 / Math.PI)); dot.setAttribute("cy", pc.sy(om)); }
+    const sc = document.getElementById("scrub"); if (sc && document.activeElement !== sc) sc.value = S.play.t;
+  }
+  let raf = 0, lastTs = 0;
+  function loop(ts) {
+    const r = sim();
+    if (!S.play.on || !r || S.screen !== "simulate") { raf = 0; return; }
+    const dt = lastTs ? Math.min(0.05, (ts - lastTs) / 1000) : 0; lastTs = ts;
+    S.play.t += dt * S.play.speed;
+    if (S.play.t > r.t[r.t.length - 1]) S.play.t = 0;
+    frame();
+    raf = requestAnimationFrame(loop);
+  }
+  function play(on) { S.play.on = on; const b = $("#playBtn"); if (b) b.innerHTML = `${ic(on ? "pause" : "play")} ${on ? "Pause" : "Play"}`; if (on && !raf) { lastTs = 0; raf = requestAnimationFrame(loop); } }
+
+  /* ---------- 5 · Validation ---------- */
+  function vValidate() {
+    if (!S.model || !guardsOk()) return head("Validation", "") + emptyState("No valid model yet", "The equations must pass every guard first.", goBtn("model", "Equations & reasoning →"));
+    const sw = sweep(), va = validation(), cfg = S.sweepCfg, D = C.DATASETS;
+    const datasets = `<div class="grid-2">${[D.R1, D.D1].map(d => `<div class="panel" data-trace="data:${d.id}" style="cursor:pointer"><div class="panel-head"><h3><span class="mono muted">${d.id}</span> ${esc(d.name)}</h3>${pill(d.trust === "exact" ? "exact · trusted" : "illustrative data", d.trust === "exact" ? "ok" : "warn")}</div><div class="panel-body"><p class="small">${esc(d.desc)}</p>${d.formula ? `<code>${esc(d.formula)}</code>` : `<span class="muted small">${d.points.length} points, θ₀ = ${d.points[0][0]}°…${d.points[d.points.length - 1][0]}°</span>`}</div></div>`).join("")}</div>`;
+    const cfgRow = `<div class="row" style="gap:12px"><span class="field-label">Sweep ${symHtml("theta0")}</span>${["from", "to", "step"].map(k => `<label class="row small" style="gap:4px">${k}<input class="input num" style="width:72px;padding:4px 8px" data-input="sweep" data-k="${k}" value="${cfg[k]}">°</label>`).join("")}${S.revised ? pill("revised domain", "accent") + ` <button class="btn sm ghost" data-act="unrevise">undo</button>` : ""}</div>`;
+    if (!sw) return `${head("Validation", "Two questions, answered by the solver: does the model reproduce trusted data, and where does the claim break?")}
+      ${datasets}<div class="panel" data-tour="sweep"><div class="empty"><span class="big">Sweep the amplitude</span><p>${Math.floor((cfg.to - cfg.from) / cfg.step) + 1} solver runs from ${cfg.from}° to ${cfg.to}°, compared point by point with R1 and D1.</p>${cfgRow}<button class="btn primary" data-act="sweep">${ic("chart")} Run validation sweep</button></div></div>`;
+    const pts = sw.pts, eps = val("eps") / 100, busy = !!S.sweepPartial;
+    const exact = []; for (let a = 0; a <= Math.max(cfg.to, 60) + 1e-9; a += 0.5) exact.push([a, C.exactPeriodRatio(a * Math.PI / 180)]);
+    const benchPts = C.DATASETS.D1.points.map(([a, T]) => [a, T / (2 * Math.PI * Math.sqrt(1 / 9.80665))]);
+    const xr = [0, Math.max(cfg.to, 60) + 2];
+    const main = chart("ch-val", { title: "Period ratio T/T₀ against the release amplitude", wide: true, w: 760, h: 300, x: { label: "θ₀ (°)", range: xr, fmt: v => fx(v, 0) }, y: { label: "T / T₀", range: [0.99, Math.max(1.08, ...pts.map(p => p.ratio)) + .005], fmt: v => fx(v, 2) }, tipFmt: v => fx(v, 5),
+      bands: [{ y0: 1 - eps, y1: 1 + eps, label: `claim: within ±${val("eps")}%`, legend: "claimed band" }],
+      vmarks: va && va.th ? [{ x: va.th, label: `leaves the band at ${fx(va.th, 1)}°` }] : [],
+      series: [{ name: "R1 exact", color: "var(--series-2)", pts: exact, width: 5, opacity: .45 }, { name: "D1 bench (±1σ)", color: "var(--series-3)", kind: "dots", pts: benchPts, err: benchPts.map(() => C.DATASETS.D1.sigma / (2 * Math.PI * Math.sqrt(1 / 9.80665))), r: 3.5 }, { name: "simulation", color: "var(--series-1)", kind: "both", pts: pts.map(p => [p.a, p.ratio]), r: 3.5 }] });
+    const resid = va ? chart("ch-res", { title: "Bench residuals, in σ", w: 380, h: 220, x: { label: "θ₀ (°)", range: xr, fmt: v => fx(v, 0) }, y: { label: "σ", range: [-3, 3], fmt: v => fx(v, 0) }, tipFmt: v => fx(v, 2) + " σ",
+      bands: [{ y0: -2, y1: 2, legend: "±2σ" }], hmarks: [{ y: 0 }], series: [{ name: "(D1 − simulation) / σ", color: "var(--series-3)", kind: "dots", pts: va.bench.map(p => [p.a, p.z]) }] }) : "";
+    const solverErr = va ? chart("ch-err", { title: "Solver error against R1", w: 380, h: 220, x: { label: "θ₀ (°)", range: xr, fmt: v => fx(v, 0) }, y: { label: "relative error", fmt: v => sci(v) }, tipFmt: v => sci(v),
+      series: [{ name: "(simulation − R1) / R1", color: "var(--series-1)", kind: "both", pts: pts.map(p => [p.a, p.err]) }] }) : "";
+    const metrics = va ? `<div class="metrics" data-tour="metrics">
+      <button class="metric ${va.refOk ? "ok" : "bad"}" data-trace="result:refErr"><span class="lab">Solver vs exact solution R1</span><span class="val">${sci(va.refErr)}</span><span class="note">max relative error · needs &lt; ${sci(va.refTol)}${va.drag ? " (R1 assumes b = 0)" : ""}</span></button>
+      <button class="metric ${va.benchOk ? "ok" : "bad"}" data-trace="result:chi2"><span class="lab">Model vs bench data D1</span><span class="val">χ²/N = ${fx(va.chi2, 2)}</span><span class="note">${va.within2}/${va.bench.length} points within 2σ · needs ≤ 2</span></button>
+      <button class="metric ${va.holds ? "ok" : "bad"}" data-trace="result:threshold"><span class="lab">Claim holds up to</span><span class="val">${va.th ? fx(va.th, 1) + "°" : va.holds ? cfg.to + "° ✓" : "—"}</span><span class="note">${va.th ? `|T/T₀ − 1| reaches ${val("eps")}% here` : va.holds ? "the whole swept domain" : va.thNote}</span></button>
+      <button class="metric ${Math.abs(va.worst.dev) <= eps ? "ok" : "bad"}" data-trace="result:worst"><span class="lab">At ${va.worst.a}°</span><span class="val">${pct(va.worst.dev)}</span><span class="note">${fx(Math.abs(va.worst.dev) / eps, 1)}× the tolerance</span></button></div>` : `<div class="panel"><div class="panel-body"><div class="row between"><span>Sweeping θ₀… ${pts.length} runs</span><span class="mono small">${pts.length ? pts[pts.length - 1].a + "°" : ""}</span></div><div class="progress"><i style="width:${Math.round(pts.length / (Math.floor((cfg.to - cfg.from) / cfg.step) + 1) * 100)}%"></i></div></div></div>`;
+    const table = `<div class="panel"><div class="panel-head"><h3>Sweep data</h3><button class="btn sm" data-act="tableToggle">${S.tableView ? "Hide" : "Show"} table</button></div>${S.tableView ? `<div class="panel-body flush tbl-wrap"><table class="tbl"><thead><tr><th class="r">θ₀ (°)</th><th class="r">T sim (s)</th><th class="r">T₀ (s)</th><th class="r">T/T₀</th><th class="r">R1 exact</th><th class="r">error vs R1</th><th>claim</th></tr></thead><tbody>${pts.map(p => `<tr><td class="r num">${p.a}</td><td class="r num mono">${fx(p.T, 6)}</td><td class="r num mono">${fx(p.T0, 6)}</td><td class="r num mono">${fx(p.ratio, 6)}</td><td class="r num mono">${fx(p.ref, 6)}</td><td class="r num mono">${sci(p.err)}</td><td>${p.holds ? pill("✓ holds", "ok") : pill("✕ " + pct(p.dev), "bad")}</td></tr>`).join("")}</tbody></table></div>` : ""}</div>`;
+    return `${head("Validation", "Two questions, answered by the solver: does the model reproduce trusted data, and where does the claim break?", `<span class="muted small">${pts.length} runs · ${fx(S.sweepMs || sw.ms, 0)} ms</span>${busy ? "" : `<button class="btn" data-act="sweep">${ic("reset")} Re-run</button>` + goBtn("report", "Verdict & report →")}`)}
+      ${metrics}
+      ${va ? verdictBox(va) : ""}
+      <div class="plots" data-tour="valchart">${main}${resid}${solverErr}</div>
+      <div class="panel"><div class="panel-body">${cfgRow}</div></div>
+      ${datasets}${table}`;
+  }
+  function verdictBox(va, big) {
+    const label = { supported: "Supported", rejected: "Rejected", inconclusive: "Inconclusive" }[va.verdict], cls = { supported: "ok", rejected: "bad", inconclusive: "warn" }[va.verdict];
+    const sent = va.verdict === "rejected"
+      ? `The claim fails. The period leaves the ±${val("eps")}% band at θ₀ = ${fx(va.th, 1)}°${va.th ? "" : ""}, and at ${va.worst.a}° it is ${pct(va.worst.dev)} off, ${fx(Math.abs(va.worst.dev) / va.eps, 1)}× the tolerance. The model itself is sound: it matches the exact solution to ${sci(va.refErr)} and the bench data with χ²/N = ${fx(va.chi2, 2)}.`
+      : va.verdict === "supported" ? `The claim holds on the whole tested domain (θ₀ = ${S.sweepCfg.from}°…${S.sweepCfg.to}°): the largest deviation is ${pct(va.worst.dev)} at ${va.worst.a}°, inside ±${val("eps")}%. The model matches the exact solution and the bench data.`
+      : `The model could not be validated (${!va.refOk ? "solver vs R1 out of tolerance" : ""}${!va.refOk && !va.benchOk ? ", " : ""}${!va.benchOk ? `bench χ²/N = ${fx(va.chi2, 2)} > 2` : ""}). Fix the model before trusting a verdict on the claim.`;
+    return `<div class="verdict ${cls}" data-tour="verdict" data-trace="result:verdict" style="cursor:pointer"><span class="stamp">${label}</span><div class="stack" style="gap:6px"><b style="font:600 var(--fs-lg)/1.3 var(--font-display)">${big ? esc(S.revised ? S.revised.text : C.EXTRACTION.claim.statement) : "Verdict on the hypothesis"}</b><p style="font-size:var(--fs-sm)">${sent}</p></div></div>`;
+  }
+
+  /* ---------- 6 · Verdict & report ---------- */
+  function bundle() {
+    const va = validation(), sw = sweep();
+    return {
+      schema: "prelab.run/0.1", created: new Date().toISOString().slice(0, 10), hypothesis: S.hyp,
+      extraction: exNow(), reasoning: C.REASONING, model: S.model,
+      guards: guards().map(g => ({ id: g.id, name: g.name, ok: g.ok, detail: g.detail })),
+      simulation: sim() ? { theta0_deg: val("theta0"), T_s: sim().T, T0_s: sim().T0, steps: sim().steps } : null,
+      sweep: sw && !S.sweepPartial ? { config: S.sweepCfg, points: sw.pts.map(p => ({ theta0_deg: p.a, T_s: +p.T.toFixed(9), ratio: +p.ratio.toFixed(9), exact_ratio: +p.ref.toFixed(9), holds: p.holds })) } : null,
+      validation: va ? { verdict: va.verdict, threshold_deg: va.th, max_error_vs_R1: va.refErr, bench_chi2_per_point: va.chi2, worst: { theta0_deg: va.worst.a, deviation: va.worst.dev } } : null,
+      datasets: ["R1", "D1"].map(k => ({ id: k, name: C.DATASETS[k].name, trust: C.DATASETS[k].trust }))
+    };
+  }
+  const seal = () => C.sha256(JSON.stringify(bundle()));
+  function vReport() {
+    const va = validation();
+    if (!va) return head("Verdict & report", "") + emptyState("No verdict yet", "Run the validation sweep first.", goBtn("validate", "Validation →"));
+    const domainMax = va.th ? Math.floor(va.th) : null;
+    const revs = va.verdict === "rejected" ? [
+      { text: `For swing amplitudes up to ${domainMax}°, the pendulum's period stays within ${val("eps")}% of 2π√(L/g).`, why: `Restrict the domain to where the solver shows the claim holds (limit ${fx(va.th, 1)}°).`, act: `<button class="btn primary sm" data-act="revise" data-to="${domainMax}" data-tour="revise">Retest this claim</button>` },
+      { text: `For any amplitude up to ${S.sweepCfg.to}°, the period stays within ${fx(va.corr * 100 + 0.005, 2)}% of 2π√(L/g)·(1 + θ₀²/16).`, why: "Keep the domain, add a one-line amplitude correction to the firmware.", act: pill("max error " + fx(va.corr * 100, 2) + "%", "ok") }
+    ] : [];
+    const g = guards();
+    return `${head("Verdict & report", "What the simulation says about the hypothesis, before anything is built.", `<button class="btn" data-act="copySummary">${ic("copy")} Copy summary</button><button class="btn" data-act="download">${ic("download")} Run bundle (.json)</button><button class="btn" data-act="print">Print</button>`)}
+      ${verdictBox(va, true)}
+      <div class="grid-2">
+        <div class="panel"><div class="panel-head"><h3>Claim vs finding</h3></div><div class="panel-body flush"><table class="tbl"><tbody>
+          <tr><td class="muted">Hypothesis</td><td>${esc(S.hyp)}</td></tr>
+          <tr><td class="muted">Claim</td><td>${eqHtml(eqById("E8"), "sm")} for ${symHtml("theta0")} ≤ ${S.sweepCfg.to}°</td></tr>
+          <tr><td class="muted">Finding</td><td>${va.th ? `holds up to <span class="trace" data-trace="result:threshold">${fx(va.th, 2)}°</span>, fails beyond` : va.holds ? "holds on the whole domain" : va.thNote}; worst <span class="trace" data-trace="result:worst">${pct(va.worst.dev)} at ${va.worst.a}°</span></td></tr>
+          <tr><td class="muted">Why</td><td>The prediction 2π√(L/g) assumes sin θ ≈ θ (<button class="ref-chip" data-trace="asm:A3">A3 ↗</button>). The full equation <button class="ref-chip" data-trace="eq:E2">E2 ↗</button> swings slower at large amplitudes.</td></tr>
+          <tr><td class="muted">Model trust</td><td>${va.refOk ? "✓" : "✕"} exact solution (<span class="trace" data-trace="result:refErr">${sci(va.refErr)}</span>) · ${va.benchOk ? "✓" : "✕"} bench data (<span class="trace" data-trace="result:chi2">χ²/N ${fx(va.chi2, 2)}</span>) · ${g.filter(x => x.ok).length}/${g.length} guards</td></tr>
+          <tr><td class="muted">Your edits</td><td>${Object.keys(S.edits).length ? Object.entries(S.edits).map(([s, e]) => `${symHtml(s)}: ${num(e.from)} → ${num(e.to)} ${esc(V()[s].unit)}`).join(" · ") : "none"}</td></tr>
+        </tbody></table></div></div>
+        <div class="stack">
+          ${revs.length ? `<div class="panel" data-tour="revisions"><div class="panel-head"><h3>Revised hypotheses</h3><span class="muted small">Computed from the sweep, not written by the AI</span></div><div class="panel-body revise">${revs.map(r => `<div class="revise-item"><div><b>${esc(r.text)}</b><div class="muted small">${esc(r.why)}</div></div>${r.act}</div>`).join("")}</div></div>` : ""}
+          ${S.revised ? `<div class="callout ok"><b>Retested: ${esc(S.revised.text)}</b><span>Verdict on the revised claim: ${va.verdict}. <button class="btn sm ghost" data-act="unrevise">Back to the original claim</button></span></div>` : ""}
+          <div class="callout accent"><b>Found before building</b><span>${va.verdict === "rejected" ? `The firmware does need an amplitude correction above ${fx(va.th, 0)}°. Learned in ${fx(sweep().ms, 0)} ms of compute instead of a bench rig.` : "The claim survives the simulation. Now it is worth the bench time."}</span></div>
+          <div class="panel"><div class="panel-head"><h3>Reproducibility</h3></div><div class="panel-body"><dl class="kv">
+            <dt>Seal (SHA-256)</dt><dd class="mono small" style="overflow-wrap:anywhere">${seal()}</dd>
+            <dt>Solver</dt><dd>${esc(S.model.solver.method)}, dt = ${S.model.solver.dt * 1000} ms, Hermite-interpolated zero crossings</dd>
+            <dt>Model</dt><dd>${S.model.equations.length} equations · <button class="ref-chip" data-act="go" data-screen="bundle">run bundle ↗</button></dd>
+            <dt>AI mode</dt><dd>${AI.mode} · output checked by ${g.length} deterministic guards</dd></dl></div></div>
+        </div>
+      </div>`;
+  }
+
+  /* ---------- Evidence ---------- */
+  function vTrace() {
+    if (!S.model) return head("Trace matrix", "") + emptyState("No model yet", "The matrix links variables, equations and scene objects once the equations exist.", goBtn("model", "Equations & reasoning →"));
+    const eqs = S.model.equations, vars = S.ex.variables;
+    return `${head("Trace matrix", "Every variable against every equation and every object in the 2D scene. Hover a row or a column; click to open its trace.")}
+      <div class="panel"><div class="panel-body flush tbl-wrap"><table class="tbl"><thead><tr><th>Variable</th>${eqs.map(e => `<th class="r" data-eq="${e.id}" data-trace="eq:${e.id}" style="cursor:pointer">${e.id}</th>`).join("")}<th>Scene objects</th><th>Assumptions</th></tr></thead><tbody>
+      ${vars.map(v => { const us = eqs.map(e => eqVars(e).includes(v.symbol)); const asm = S.ex.assumptions.filter(a => (a.vars || []).includes(v.symbol));
+        return `<tr class="var-row" data-var="${v.symbol}" data-trace="var:${v.symbol}"><td><span class="var-sym">${symHtml(v.symbol)}</span> <span class="small">${esc(v.name)}</span></td>${us.map((u, i) => `<td class="r" style="color:var(--accent)">${u ? "●" : '<span class="muted">·</span>'}</td>`).join("")}<td>${(v.objects || []).map(o => `<button class="chip" data-obj="${o}" data-trace="obj:${o}">${esc(OBJECTS[o].name)}</button>`).join(" ") || '<span class="muted small">—</span>'}</td><td>${asm.map(a => `<button class="ref-chip" data-trace="asm:${a.id}">${a.id}</button>`).join(" ")}</td></tr>`; }).join("")}
+      </tbody></table></div></div>
+      <div class="callout info"><b>Unused variables are a smell</b><span>${vars.filter(v => !eqs.some(e => eqVars(e).includes(v.symbol))).map(v => symHtml(v.symbol)).join(", ") || "None: every variable appears in at least one equation."}</span></div>`;
+  }
+  function vBundle() {
+    const b = bundle();
+    return `${head("Run bundle (JSON)", "Everything needed to reproduce this run: the hypothesis, the extraction with your edits, the reasoning, the model, the guards and the results.", `<button class="btn" data-act="download">${ic("download")} Download</button>`)}
+      <div class="panel"><div class="panel-head"><h3>prelab.run/0.1</h3><span class="mono small muted">SHA-256 ${seal().slice(0, 16)}…</span></div><div class="panel-body"><pre class="json" style="max-height:none">${jsonHtml(b)}</pre></div></div>`;
+  }
+  function vLog() {
+    return `${head("Audit trail", "Who did what, and when. Each entry is chained to the previous one by SHA-256, so the history cannot be rewritten unnoticed.")}
+      <div class="panel"><div class="panel-body flush tbl-wrap">${S.log.length ? `<table class="tbl"><thead><tr><th>Time</th><th>Actor</th><th>Action</th><th>Detail</th><th>Hash</th></tr></thead><tbody>${S.log.map(l => `<tr><td class="mono small">${l.t}</td><td>${pill(esc(l.actor), l.actor === "ai" ? "info" : l.actor === "scientist" ? "accent" : l.actor === "solver" ? "ok" : "")}</td><td>${esc(l.action)}</td><td class="small muted">${esc(l.detail)}</td><td class="mono small muted">${l.hash.slice(0, 12)}…</td></tr>`).join("")}</tbody></table>` : `<div class="empty">Nothing yet.</div>`}</div></div>`;
+  }
+  let TESTS = null;
+  function vTests() {
+    TESTS = TESTS || C.selfTest();
+    return `${head("Solver self-tests", "The parser, the unit checker and the solver are tested against exact results every time this page loads. The same tests run in Node: <code>node test_core.cjs</code>.")}
+      <div class="panel"><div class="panel-head"><h3>${TESTS.filter(t => t.ok).length}/${TESTS.length} passed</h3></div><div class="panel-body flush guards">${TESTS.map(t => `<div class="guard ${t.ok ? "pass" : "fail"}"><span class="gi">${t.ok ? "✓" : "✕"}</span><div><b>${esc(t.name)}</b>${t.detail ? `<div class="det">${esc(t.detail)}</div>` : ""}</div><span></span></div>`).join("")}</div></div>`;
+  }
+  const RENDER = { overview: vOverview, hypothesis: vHypothesis, extract: vExtract, model: vModel, simulate: vSimulate, validate: vValidate, report: vReport, trace: vTrace, bundle: vBundle, log: vLog, tests: vTests };
+
+  /* ===================================================================================
+     TRACE DRAWER: the linear trail behind any symbol, equation, object or result
+     =================================================================================== */
+  const step = (kind, icn, title, html) => `<div class="trail-step ${kind}"><div class="trail-ic">${icn}</div><div class="trail-content"><div class="trail-title">${title}</div>${html}</div></div>`;
+  const quoteIn = q => { const h = esc(S.hyp), i = h.indexOf(esc(q)); return i < 0 ? h : `${h.slice(0, i)}<mark>${esc(q)}</mark>${h.slice(i + esc(q).length)}`; };
+  const eqChip = e => `<div class="trail-box" data-eq="${e.id}" data-trace="eq:${e.id}" style="cursor:pointer"><span class="mono muted small">${e.id}</span> ${eqHtml(e, "sm")}</div>`;
+  const varChip = s => `<button class="chip" data-var="${s}" data-trace="var:${s}"><span class="var-sym" style="font-size:.95rem">${symHtml(s)}</span> ${esc(V()[s] ? V()[s].name : s === "t" ? "Time" : "?")}</button>`;
+  const objChip = o => `<button class="chip" data-obj="${o}" data-trace="obj:${o}">${esc(OBJECTS[o].name)}</button>`;
+  function traceVar(s) {
+    if (s === "t") return { title: `<span class="var-sym">t</span> Time`, sub: "s · independent", body: `<p class="def">${esc(V().t ? V().t.definition : "Time since release.")}</p>` };
+    const v = V()[s]; if (!v) return null;
+    const i = S.ex.variables.indexOf(v), e = S.edits[s], used = S.model ? S.model.equations.filter(q => eqVars(q).includes(s)) : [];
+    const src = v.source.kind === "hypothesis" ? step("src", "“", "Source: your hypothesis", `<div class="trail-box hyp-quote" style="padding:8px 10px">${quoteIn(v.source.quote)}</div>`)
+      : step("src", v.source.kind === "constant" ? "c" : "?", v.source.kind === "constant" ? "Source: standard constant" : v.source.kind === "default" ? "Source: AI default (not in your text)" : "Source: introduced by the model", `<div class="trail-box">${esc(v.source.reason)}</div>`);
+    const asm = S.ex.assumptions.filter(a => (a.vars || []).includes(s));
+    const shown = v.value == null ? (s === "T0" ? `${fx(T0now(), 6)} s (from E5)` : s === "T" && sim() ? `${fx(sim().T, 6)} s at θ₀ = ${val("theta0")}° (solver)` : "computed by the solver") : null;
+    return {
+      title: `<span class="var-sym" style="font-size:1.4rem">${symHtml(s)}</span> ${esc(v.name)}`, sub: `${v.unit} · ${v.role}${v.range ? ` · range ${v.range.join("–")}` : ""}`,
+      body: `<p class="def">${esc(v.definition)}</p>
+        ${v.value != null ? `<div class="row"><span class="field-label">Value</span><div class="val-cell">${valInput(v)}</div>${e ? pill(`was ${num(e.from)}`, "warn") : ""}</div>` : `<div class="row"><span class="field-label">Value</span><span class="mono">${shown}</span></div>`}
+        <div class="trail">${src}
+        ${step("ai", "AI", `Extracted as <code>variables[${i}]</code>`, `<pre class="json" style="max-height:220px">${jsonHtml(exNow().variables[i])}</pre>`)}
+        ${step("you", "✓", e ? "Edited by you" : S.approved ? "Approved by you" : "Waiting for your review", e ? `<div class="trail-box">${num(e.from)} → <b>${num(e.to)}</b> ${esc(v.unit)}${e.reason ? ` · ${esc(e.reason)}` : ""}</div>` : "")}
+        ${step("fn", "=", `Used in ${used.length} equation${used.length === 1 ? "" : "s"}`, used.length ? used.map(eqChip).join("") : `<span class="muted small">${S.model ? "Not used by any equation." : "Equations not derived yet."}</span>`)}
+        ${step("res", "◎", "Shown as", `<div class="chips">${(v.objects || []).map(objChip).join("") || '<span class="muted small">No scene object.</span>'}</div>${asm.length ? `<div class="chips">${asm.map(a => `<button class="ref-chip" data-trace="asm:${a.id}">${a.id} · ${esc(a.text.slice(0, 40))}… ↗</button>`).join("")}</div>` : ""}`)}
+        </div>`
+    };
+  }
+  function traceEq(id) {
+    const e = eqById(id); if (!e) return null;
+    const orig = C.MODEL.equations.find(x => x.id === id), steps = (e.steps || []).map(sid => C.REASONING.steps.find(x => x.id === sid)).filter(Boolean);
+    const row = (guards().find(x => x.id === "G2").rows || []).find(r => r.id === id), err = system().eq.find(x => x.id === id).error;
+    return {
+      title: `<span class="mono muted">${id}</span> ${esc(e.label)}`, sub: `${e.kind}${e.role ? " · " + e.role : ""}`,
+      body: `<div class="trail-box" style="padding:14px">${eqHtml(e, "big")}</div>
+        <div class="stack" style="gap:6px"><span class="field-label">Edit the right-hand side (symbols: ${S.ex.variables.map(v => v.symbol).join(", ")}, pi; functions: sin cos sqrt exp abs)</span>
+          <div class="row" style="flex-wrap:nowrap"><input class="input mono" id="eqEdit" value="${esc(e.rhs)}" data-eq-id="${id}"><button class="btn primary sm" data-act="eqApply" data-id="${id}">Apply</button>${S.eqEdits[id] ? `<button class="btn sm" data-act="eqReset" data-id="${id}">AI version</button>` : ""}</div>
+          ${S.eqEdits[id] ? `<span class="muted small">AI wrote: <code>${esc(orig.rhs)}</code></span>` : ""}</div>
+        <div class="trail">
+        ${step("ai", "AI", `Derived in ${steps.map(x => x.id).join(", ") || "the model"}`, steps.map(x => `<button class="trail-box" style="text-align:left;cursor:pointer" data-trace="step:${x.id}"><b>${x.id} · ${esc(x.title)}</b><div class="small muted">${esc(x.text.replace(/\{(\w+)\}/g, (m, s) => symTxt(s)).slice(0, 150))}…</div></button>`).join(""))}
+        ${(e.assumptions || []).length ? step("src", "A", "Rests on", e.assumptions.map(a => { const x = S.ex.assumptions.find(y => y.id === a); return `<button class="trail-box" style="text-align:left;cursor:pointer" data-asm="${a}" data-trace="asm:${a}"><b>${a}</b> ${esc(x.text)}${x.critical ? " " + pill("under test", "bad") : ""}</button>`; }).join("")) : ""}
+        ${step("fn", "u", "Unit check (G2)", err ? `<div class="trail-box" style="color:var(--bad)">${esc(err)}</div>` : row ? `<div class="trail-box mono small">${row.lhs} = ${row.rhs} ${row.ok ? "✓" : "✕ " + esc(row.errs.join("; "))}</div>` : "")}
+        ${step("you", "x", "Variables", `<div class="chips">${eqVars(e).map(varChip).join("")}</div>`)}
+        ${step("res", "◎", "Moves these scene objects", `<div class="chips">${(e.objects || []).map(objChip).join("") || '<span class="muted small">None.</span>'}</div>`)}
+        </div>`
+    };
+  }
+  function traceObj(id) {
+    const o = OBJECTS[id], vs = objVars(id), eqs = S.model ? S.model.equations.filter(e => (e.objects || []).includes(id) || eqVars(e).some(s => vs.includes(s))) : [];
+    return {
+      title: esc(o.name), sub: "object in the 2D scene",
+      body: `<p class="def">${esc(o.desc)}</p><div class="trail">
+        ${step("you", "x", "Variables it shows", `<div class="chips">${vs.map(varChip).join("") || '<span class="muted small">None: a fixed reference.</span>'}</div>${vs.filter(s => V()[s].value != null).map(s => `<div class="row"><span class="var-sym">${symHtml(s)}</span><div class="val-cell">${valInput(V()[s])}</div></div>`).join("")}`)}
+        ${step("fn", "=", "Equations that move it", eqs.map(eqChip).join("") || '<span class="muted small">None.</span>')}
+        ${step("res", "◎", "In the scene", `<button class="btn sm" data-act="go" data-screen="simulate">Open the simulation →</button>`)}</div>`
+    };
+  }
+  function traceAsm(id) {
+    const a = S.ex.assumptions.find(x => x.id === id); if (!a) return null;
+    const eqs = S.model ? S.model.equations.filter(e => (e.assumptions || []).includes(id)) : [];
+    return {
+      title: `<span class="mono muted">${id}</span> ${esc(a.text)}`, sub: `${a.kind} assumption · ${a.status}`,
+      body: `<div class="trail">
+        ${step("src", "“", a.quote ? "From your hypothesis" : "Not in your text: the AI made it explicit", a.quote ? `<div class="trail-box hyp-quote" style="padding:8px 10px">${quoteIn(a.quote)}</div>` : `<div class="trail-box">${esc(a.why)}</div>`)}
+        ${a.quote && a.why ? step("ai", "AI", "Why it matters", `<div class="trail-box">${esc(a.why)}</div>`) : ""}
+        ${step("fn", "→", "Effect on the model", `<div class="trail-box">${esc(a.effect)}</div>${eqs.map(eqChip).join("")}`)}
+        ${step("you", "x", "Variables", `<div class="chips">${(a.vars || []).map(varChip).join("")}</div>`)}</div>`
+    };
+  }
+  function traceStep(id) {
+    const s = C.REASONING.steps.find(x => x.id === id); if (!s) return null;
+    return { title: `<span class="mono muted">${id}</span> ${esc(s.title)}`, sub: `reasoning step · ${s.kind}`, body: `<p class="def">${richText(s.text)}</p>${s.eq && eqById(s.eq) ? eqChip(eqById(s.eq)) : ""}${s.inline ? `<div class="trail-box">${eqHtml(s.inline, "sm")}</div>` : ""}${s.terminal ? terminalUnits() : ""}` };
+  }
+  function traceGuard(id) {
+    const g = guards().find(x => x.id === id); if (!g) return null;
+    return { title: `${g.id} · ${esc(g.name)}`, sub: g.ok ? "pass" : g.skip ? "skipped" : "fail", body: `<div class="callout ${g.ok ? "ok" : g.skip ? "" : "bad"}"><b>${g.ok ? "✓ Passes" : g.skip ? "Skipped" : "✕ Fails"}</b>${esc(g.detail)}</div><p class="def">${esc(g.how)}</p>${g.rows ? terminalUnits() : ""}<p class="muted small">Guards are plain code in CORE, not the language model. They run again on every edit.</p>` };
+  }
+  function traceData(id) {
+    const d = C.DATASETS[id]; if (!d) return null;
+    const T0b = d.L ? 2 * Math.PI * Math.sqrt(d.L / d.g) : 0;
+    return { title: `<span class="mono muted">${id}</span> ${esc(d.name)}`, sub: d.trust === "exact" ? "trusted · analytic" : "illustrative bench data", body: `<p class="def">${esc(d.desc)}</p>${d.formula ? `<div class="trail-box"><code>${esc(d.formula)}</code></div><div class="callout"><b>Spot check against A&amp;S table 17.5</b><span class="mono small">K(sin 30°) = ${C.ellipK(0.5).toFixed(10)} · table 1.6857503548</span></div>` : `<table class="tbl"><thead><tr><th class="r">θ₀ (°)</th><th class="r">T (s)</th><th class="r">T/T₀</th></tr></thead><tbody>${d.points.map(([a, T]) => `<tr><td class="r">${a}</td><td class="r mono">${T.toFixed(4)} ± ${d.sigma}</td><td class="r mono">${(T / T0b).toFixed(4)}</td></tr>`).join("")}</tbody></table>`}` };
+  }
+  function traceResult(k) {
+    const va = validation(); if (!va) return null;
+    const claim = step("src", "“", "The claim", `<div class="trail-box hyp-quote" style="padding:8px 10px">${quoteIn(S.ex.claim.quote)}</div>${eqChip(eqById("E8"))}`);
+    const model = step("ai", "AI", "The model (approved, guarded)", eqChip(eqById("E2")) + eqChip(eqById("E5")));
+    const solver = step("fn", "∫", "The solver", `<div class="trail-box small">RK4, dt = ${S.model.solver.dt * 1000} ms; T between two upward zero crossings of θ (Hermite interpolation). G5: ${esc(guards().find(g => g.id === "G5").detail)}</div>`);
+    const M = {
+      threshold: { title: va.th ? `The claim holds up to θ₀ = ${fx(va.th, 2)}°` : "Where the claim holds", calc: `<div class="trail-box small">Sweep: first failing amplitude ${va.pts.find(p => !p.holds) ? va.pts.find(p => !p.holds).a + "°" : "none"}. Then 30 bisection steps on the solver between the last passing and the first failing amplitude, until |T/T₀ − 1| = ε = ${val("eps")}%.</div>`, res: va.th ? `${fx(va.th, 4)}°` : va.holds ? "holds everywhere" : va.thNote },
+      worst: { title: `At ${va.worst.a}°: T/T₀ − 1 = ${pct(va.worst.dev, 3)}`, calc: `<div class="trail-box mono small">T = ${fx(va.worst.T, 6)} s, T₀ = ${fx(va.worst.T0, 6)} s<br>T/T₀ = ${fx(va.worst.ratio, 6)} → ${pct(va.worst.dev, 3)} vs ε = ${val("eps")}%</div>`, res: `${fx(Math.abs(va.worst.dev) / va.eps, 2)}× the tolerance` },
+      refErr: { title: `Solver vs exact solution: ${sci(va.refErr)}`, calc: `<div class="trail-box small">For each of ${va.pts.length} amplitudes: (T_sim/T₀ − 2K(sin(θ₀/2))/π) / exact. K by the arithmetic–geometric mean, not by the solver.</div>`, res: va.refOk ? "✓ within tolerance" : "✕ out of tolerance" },
+      chi2: { title: `Model vs bench data: χ²/N = ${fx(va.chi2, 2)}`, calc: `<div class="trail-box small">${va.bench.length} bench points (D1, illustrative), each compared as T/T₀ with the solver at the same amplitude, in units of σ = ${C.DATASETS.D1.sigma} s. ${va.within2}/${va.bench.length} within 2σ.</div>`, res: va.benchOk ? "✓ consistent (≤ 2)" : "✕ inconsistent" },
+      verdict: { title: `Verdict: ${va.verdict}`, calc: `<div class="trail-box small">Supported if the model is validated (R1 and D1) and every swept amplitude satisfies E8. Rejected if the model is validated and at least one amplitude violates E8. Otherwise inconclusive.</div>`, res: va.verdict }
+    }[k];
+    if (!M) return null;
+    return { title: esc(M.title), sub: "result · computed, not generated", body: `<div class="trail">${claim}${model}${solver}${step("you", "Σ", "The computation", M.calc)}${step("res", "✓", "Result", `<div class="trail-box"><b>${esc(M.res)}</b></div>`)}</div><div class="callout ok"><b>Why you can trust this number</b>The language model wrote the equations; plain code checked their units and computed the number. The same code reproduces the exact solution to ${sci(va.refErr)}.</div>` };
+  }
+  const TRACE = { var: traceVar, eq: traceEq, obj: traceObj, asm: traceAsm, step: traceStep, guard: traceGuard, data: traceData, result: traceResult };
+  function openTrace(key) {
+    const [kind, ...rest] = key.split(":"), id = rest.join(":");
+    if (!S.ex || !TRACE[kind]) return;
+    const t = TRACE[kind](id); if (!t) return;
+    S.drawer = key;
+    $("#drawerTitle").innerHTML = `<span class="eyebrow">Trace</span><h3>${t.title}</h3><span class="muted small">${esc(t.sub)}</span>`;
+    $("#drawerBody").innerHTML = t.body;
+    $("#drawer").classList.add("open"); $("#drawer").setAttribute("aria-hidden", "false");
+  }
+  const closeDrawer = () => { S.drawer = null; $("#drawer").classList.remove("open"); $("#drawer").setAttribute("aria-hidden", "true"); };
+
+  /* ---------- hover tracing: symbol ↔ equation ↔ object ↔ JSON ↔ table ---------- */
+  let hiKey = "";
+  function hiFrom(el) {
+    const key = el ? (el.dataset.var || "") + "|" + (el.dataset.obj || "") + "|" + (el.dataset.eq || "") + "|" + (el.dataset.asm || "") : "";
+    if (key === hiKey) return; hiKey = key;
+    document.querySelectorAll(".hl").forEach(x => x.classList.remove("hl"));
+    if (!el || !S.ex) return;
+    const vars = new Set((el.dataset.var || "").split(" ").filter(Boolean));
+    const ownEq = el.dataset.eq || null, ownObj = el.dataset.obj || null, ownAsm = el.dataset.asm || null;
+    if (ownObj) objVars(ownObj).forEach(v => vars.add(v));
+    if (ownEq && eqById(ownEq)) eqVars(eqById(ownEq)).forEach(v => vars.add(v));
+    if (ownAsm) { const a = S.ex.assumptions.find(x => x.id === ownAsm); if (a) (a.vars || []).forEach(v => vars.add(v)); }
+    const hit = list => list.some(v => vars.has(v));
+    document.querySelectorAll("[data-var]").forEach(x => { if (x.dataset.obj || x.closest(".plot")) return; if (hit(x.dataset.var.split(" ")) && (!ownEq || x.closest(`[data-eq="${ownEq}"]`) || !x.closest("[data-eq]"))) x.classList.add("hl"); });
+    document.querySelectorAll("[data-obj]").forEach(x => { if (x.dataset.obj === ownObj || (!ownEq && hit(objVars(x.dataset.obj))) || (ownEq && (eqById(ownEq).objects || []).includes(x.dataset.obj))) x.classList.add("hl"); });
+    if (!ownEq) document.querySelectorAll("[data-eq]").forEach(x => { const e = eqById(x.dataset.eq); if (e && (ownAsm ? (e.assumptions || []).includes(ownAsm) : hit(eqVars(e).filter(s => s !== "t")))) x.classList.add("hl"); });
+    else document.querySelectorAll(`[data-eq="${ownEq}"]`).forEach(x => x.classList.add("hl"));
+    document.querySelectorAll("[data-asm]").forEach(x => { if (x.dataset.asm === ownAsm) x.classList.add("hl"); });
+  }
+
+  /* ===================================================================================
+     ACTIONS
+     =================================================================================== */
+  function invalidate() { if (S.drawer) setTimeout(() => S.drawer && openTrace(S.drawer), 0); }
+  function setVal(sym, x) {
+    const v = V()[sym];
+    if (!v || !Number.isFinite(x)) { toast("Please enter a number"); render(); return; }
+    if (v.range && (x < v.range[0] || x > v.range[1])) toast(`${symTxt(sym)} = ${x} is outside ${v.range.join("–")} ${v.unit}: guard G4 will fail`);
+    S.vals[sym] = x;
+    if (Math.abs(x - v.value) < 1e-12) delete S.edits[sym]; else S.edits[sym] = { from: v.value, to: x, reason: (S.edits[sym] || {}).reason || "" };
+    log("scientist", `Set ${symTxt(sym)} = ${x} ${v.unit}`, `was ${v.value}`);
+  }
+  async function analyze() {
+    const ta = $("#hypText"), text = (ta ? ta.value : S.hyp).trim();
+    if (!text) { toast("Write a hypothesis first"); return; }
+    S.hyp = text;
+    if (!AI.matches(text)) {
+      modal("Live AI not connected yet", `<p>This demo runs in <b>recorded mode</b>: it ships one fully worked example, the pendulum timing hypothesis. Analysing any other hypothesis needs the backend, which will return the same JSON shapes (<code>prelab.extraction/0.1</code>, <code>prelab.reasoning/0.1</code>, <code>prelab.model/0.1</code>).</p>`, `<button class="btn" data-act="closeModal">Close</button><button class="btn primary" data-act="useExample">Use the example</button>`);
+      return;
+    }
+    S.extracting = true; S.jsonText = ""; S.hypKey = C.sha256(text).slice(0, 8);
+    log("scientist", "Submitted the hypothesis", text.slice(0, 60) + "…");
+    go("extract");
+    const ex = await AI.extract(text, t => { S.jsonText = t; const el = $("#jsonView"); if (el && S.screen === "extract") { el.textContent = t; el.scrollTop = el.scrollHeight; } });
+    S.ex = ex; S.extracting = false; S.vals = Object.fromEntries(ex.variables.filter(v => v.value != null).map(v => [v.symbol, v.value]));
+    S.sweepCfg = { from: 5, to: ex.claim.domain.max, step: 2.5 };
+    log("ai", "Extracted variables and assumptions", `${ex.variables.length} variables, ${ex.assumptions.length} assumptions (${ex.assumptions.filter(a => a.kind === "implicit").length} implicit)`);
+    render();
+  }
+  function instantExtract() { // used by the guided demo to set up a step directly
+    if (S.ex) return;
+    S.hyp = C.EXAMPLE_HYPOTHESIS; S.hypKey = C.sha256(S.hyp).slice(0, 8); S.ex = clone(C.EXTRACTION);
+    S.vals = Object.fromEntries(S.ex.variables.filter(v => v.value != null).map(v => [v.symbol, v.value]));
+    S.sweepCfg = { from: 5, to: 60, step: 2.5 };
+    log("ai", "Extracted variables and assumptions", "");
+  }
+  function approve() { if (!S.ex) return; S.approved = true; log("scientist", "Approved the extraction", `${Object.keys(S.edits).length} edits`); render(); }
+  async function derive() {
+    if (S.deriving || S.model) return;
+    S.deriving = true; S.cotN = 0; render();
+    const model = await AI.reason(async (i, s) => {
+      S.cotTyping = i; S.cotText = "";
+      const plain = s.text.replace(/\{(\w+)\}/g, (m, x) => symTxt(x));
+      for (let k = 0; k <= plain.length; k += 7) { S.cotText = plain.slice(0, k); const el = $(`#cot-${s.id} .cot-text`); if (el) el.textContent = S.cotText; else if (S.screen === "model") render(); await wait(14); }
+      S.cotTyping = -1; S.cotN = i + 1;
+      if (i === 3) S.model = clone(C.MODEL); // the equations exist once the torque balance is written
+      if (S.screen === "model") render();
+      await wait(120);
+    });
+    S.model = S.model || model; S.deriving = false;
+    log("ai", "Derived the model", `${S.model.equations.length} equations, ${C.REASONING.steps.length} reasoning steps`);
+    const g = guards(); log("system", "Ran the guards", `${g.filter(x => x.ok).length}/${g.length} pass`);
+    render();
+  }
+  function instantModel() { if (!S.model) { S.model = clone(C.MODEL); S.cotN = C.REASONING.steps.length; S.cotTyping = -1; log("ai", "Derived the model", ""); } }
+  async function chatAsk(q) {
+    if (!q || S.chatBusy) return;
+    S.chat.push({ who: "you", text: q }); S.chat.push({ who: "ai", busy: true }); S.chatBusy = true; render(); scrollChat();
+    const a = await AI.chat(q);
+    S.chat[S.chat.length - 1] = { who: "ai", text: a }; S.chatBusy = false;
+    log("ai", "Answered a question", q);
+    render(); scrollChat();
+  }
+  const scrollChat = () => { const el = $("#chatLog"); if (el) el.scrollTop = el.scrollHeight; };
+  function runSim() { S.simRan = true; S.play.t = 0; const r = sim(); log("solver", `Simulated θ₀ = ${val("theta0")}°`, r ? `T = ${fx(r.T, 6)} s, ${r.steps} RK4 steps` : ""); render(); play(true); }
+  async function animateSweep() {
+    if (S.sweepBusy) return;
+    S.sweepBusy = true; S.sweepRan = false;
+    const sys = system(), dt = S.model.solver.dt, cfg = S.sweepCfg, pts = [], t0 = performance.now();
+    S.sweepPartial = { pts, bench: [], chi2: 0 };
+    for (let a = cfg.from; a <= cfg.to + 1e-9; a += cfg.step) { pts.push(point(sys, a, dt)); if (S.screen === "validate") render(); await wait(45); }
+    S.sweepPartial = null; S.sweepRan = true; S.sweepBusy = false;
+    const va = validation(); S.sweepMs = performance.now() - t0 - pts.length * 45; S.sweepMs = Math.max(S.sweepMs, sweep().ms);
+    log("solver", `Swept θ₀ ${cfg.from}°…${cfg.to}°`, `${pts.length} runs; verdict ${va.verdict}${va.th ? `, limit ${fx(va.th, 2)}°` : ""}`);
+    render();
+  }
+  function revise(to) {
+    S.revised = { to, text: `For swing amplitudes up to ${to}°, the period stays within ${val("eps")}% of 2π√(L/g).`, prev: Object.assign({}, S.sweepCfg) };
+    S.sweepCfg = Object.assign({}, S.sweepCfg, { to });
+    log("scientist", "Retested a revised claim", S.revised.text);
+    render(); toast(`Retested up to ${to}°: ${validation().verdict}`);
+  }
+  function unrevise() { if (!S.revised) return; S.sweepCfg = S.revised.prev; S.revised = null; log("scientist", "Back to the original claim", ""); render(); }
+  function download(name, text) {
+    try { const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([text], { type: "application/json" })); a.download = name; document.body.appendChild(a); a.click(); a.remove(); toast("Downloaded " + name); }
+    catch (e) { copy(text, "Copied (download blocked here)"); }
+  }
+  function copy(text, msg = "Copied") { (navigator.clipboard ? navigator.clipboard.writeText(text) : Promise.reject()).then(() => toast(msg), () => toast("Copy blocked by the browser")); }
+  function summary() {
+    const va = validation();
+    return `Prelab · ${S.ex.hypothesis_id}\nHypothesis: ${S.hyp}\nVerdict: ${va.verdict.toUpperCase()}${va.th ? ` — holds up to θ0 = ${fx(va.th, 2)}°, worst ${pct(va.worst.dev)} at ${va.worst.a}°` : ""}\nModel: dθ/dt = ω, dω/dt = −(g/L) sin θ − (b/m) ω (RK4, dt = 1 ms)\nValidation: max error vs exact ${sci(va.refErr)}; bench χ²/N = ${fx(va.chi2, 2)}\nSeal: ${seal()}`;
+  }
+  function modal(title, body, foot) {
+    $("#modalHost").innerHTML = `<div class="modal-back" data-act="closeModal"><div class="modal" role="dialog" aria-label="${esc(title)}"><div class="modal-head"><h3>${esc(title)}</h3><button class="btn ghost sm" data-act="closeModal" aria-label="Close">✕</button></div><div class="modal-body">${body}</div><div class="modal-foot">${foot || `<button class="btn" data-act="closeModal">Close</button>`}</div></div></div>`;
+  }
+  function aiSettings() {
+    modal("AI settings", `<div class="callout accent"><b>Recorded mode (active)</b>The AI's answers for the worked example are recorded, in the exact JSON shapes the backend will return. Everything downstream of the AI (guards, solver, validation) runs for real in this page.</div>
+      <div class="callout"><b>Live mode · backend not connected yet</b>Three calls: <code>AI.extract(text)</code> → prelab.extraction/0.1, <code>AI.reason(extraction)</code> → prelab.reasoning/0.1 + prelab.model/0.1, <code>AI.chat(question, context)</code> → text with references. The backend replaces only these.</div>`);
+  }
+  const ACT = {
+    go: el => go(el.dataset.screen),
+    tour: () => window.TOUR && TOUR.start(),
+    hypExample: () => { S.hyp = C.EXAMPLE_HYPOTHESIS; const ta = $("#hypText"); if (ta) ta.value = S.hyp; },
+    useExample: () => { $("#modalHost").innerHTML = ""; S.hyp = C.EXAMPLE_HYPOTHESIS; const ta = $("#hypText"); if (ta) ta.value = S.hyp; analyze(); },
+    analyze: () => analyze(),
+    newHyp: () => { if (!confirm("Start a new hypothesis? This run stays in the audit trail.")) return; const keep = S.log; Object.assign(S, fresh()); S.log = keep; log("scientist", "Started a new hypothesis", ""); go("hypothesis"); },
+    approve: () => approve(),
+    derive: () => derive(),
+    copyJson: () => copy(JSON.stringify(exNow(), null, 2), "Extraction JSON copied"),
+    chatAsk: el => chatAsk(el.dataset.q),
+    chatSend: (el, e) => { e.preventDefault(); const i = $("#chatInput"); const q = i.value.trim(); i.value = ""; chatAsk(q); },
+    runSim: () => runSim(),
+    playToggle: () => play(!S.play.on),
+    sweep: () => animateSweep(),
+    tableToggle: () => { S.tableView = !S.tableView; render(); },
+    revise: el => revise(+el.dataset.to),
+    unrevise: () => unrevise(),
+    eqApply: el => { const i = $("#eqEdit"), id = el.dataset.id, e = eqById(id); try { C.parse(i.value); } catch (x) { toast("Cannot parse: " + x.message); return; } const orig = C.MODEL.equations.find(q => q.id === id).rhs; e.rhs = i.value.trim(); if (e.rhs === orig) delete S.eqEdits[id]; else S.eqEdits[id] = { from: orig, to: e.rhs }; log("scientist", `Edited ${id}`, e.rhs); const g = guards(); toast(g.every(x => x.ok || x.skip) ? `${id} updated · all guards pass` : `${id} updated · ${g.filter(x => !x.ok && !x.skip).map(x => x.id).join(", ")} fail`); render(); openTrace("eq:" + id); },
+    eqReset: el => { const id = el.dataset.id; eqById(id).rhs = C.MODEL.equations.find(q => q.id === id).rhs; delete S.eqEdits[id]; log("scientist", `Restored the AI's ${id}`, ""); render(); openTrace("eq:" + id); },
+    copySummary: () => copy(summary(), "Summary copied"),
+    download: () => download(`prelab-${S.ex.hypothesis_id}.json`, JSON.stringify(bundle(), null, 2)),
+    print: () => window.print(),
+    closeModal: (el, e) => { if (el.classList.contains("modal-back") && e.target !== el) return; $("#modalHost").innerHTML = ""; }
+  };
+  const INPUT = {
+    val: el => { setVal(el.dataset.sym, parseFloat(String(el.value).replace(",", "."))); render(); invalidate(); },
+    speed: el => { S.play.speed = +el.value; },
+    lin: el => { S.play.lin = el.checked; const g = $("#linG"); if (g) g.style.display = el.checked ? "" : "none"; },
+    sweep: el => { const x = parseFloat(el.value); if (!(x > 0) && el.dataset.k !== "from") { render(); return; } S.sweepCfg = Object.assign({}, S.sweepCfg, { [el.dataset.k]: x }); if (S.sweepCfg.step < 0.25) S.sweepCfg.step = 0.25; S.revised = null; log("scientist", "Changed the sweep", JSON.stringify(S.sweepCfg)); render(); }
+  };
+  let liveT = 0;
+  const LIVE_INPUT = {
+    val: el => { const s = el.dataset.sym, x = +el.value; const box = el.closest(".slider").querySelector(".input"); if (box) box.value = x; clearTimeout(liveT); liveT = setTimeout(() => { setVal(s, x); const keep = S.play.on; render(); if (keep) play(true); else frame(); }, 60); },
+    scrub: el => { S.play.t = +el.value; play(false); frame(); }
+  };
+
+  /* ---------- shell ---------- */
+  function renderShell() {
+    if (S.theme === "system") document.documentElement.removeAttribute("data-theme"); else document.documentElement.setAttribute("data-theme", S.theme);
+    $("#themeBtn").innerHTML = `${ic("sun")}<span class="sr">Theme</span>`;
+    $("#aiBtn").innerHTML = `${ic("gear")} AI: ${AI.mode}`;
+    $("#resetBtn").innerHTML = `${ic("reset")}<span class="sr">Start over</span>`;
+    $("#demoBtn").innerHTML = `${ic("play")} Demo`;
+    const st = stage(), groups = {};
+    SCREENS.forEach(s => (groups[s.group] = groups[s.group] || []).push(s));
+    $("#rail").innerHTML = Object.entries(groups).map(([g, list]) => `<div class="rail-group">${GROUPS[g] ? `<div class="rail-label eyebrow">${GROUPS[g]}</div>` : ""}${list.map(s => { const b = s.badge && s.badge();
+      return `<button class="nav-btn ${s.step && s.step < st ? "done" : ""}" data-act="go" data-screen="${s.id}" ${S.screen === s.id ? 'aria-current="page"' : ""}><span class="nav-step">${s.step ? (s.step < st ? "✓" : s.step) : ic(s.icon)}</span><span>${s.t}</span>${b ? `<span class="nav-badge ${b.hot ? "hot" : ""} ${b.bad ? "bad" : ""}">${b.n}</span>` : ""}</button>`; }).join("")}</div>`).join("");
+  }
+  function render() {
+    renderShell();
+    const view = $("#view"), focus = document.activeElement, fid = focus && focus.id, sel = focus && focus.selectionStart;
+    view.innerHTML = RENDER[S.screen]();
+    hiKey = "";
+    if (fid && fid !== "hypText") { const el = document.getElementById(fid); if (el && el.tagName === "INPUT" && el.type !== "range") { el.focus(); try { el.setSelectionRange(sel, sel); } catch (e) { /* not a text input */ } } }
+    if (S.screen === "simulate") { frame(); if (S.play.on && !raf) { lastTs = 0; raf = requestAnimationFrame(loop); } }
+    document.title = `Prelab · ${SCREENS.find(s => s.id === S.screen).t}`;
+  }
+  function go(screen) { S.screen = screen; closeDrawer(); render(); window.scrollTo({ top: 0 }); }
+  function reset() { if (raf) cancelAnimationFrame(raf); raf = 0; Object.assign(S, fresh()); Object.keys(memo).forEach(k => delete memo[k]); S.screen = "overview"; closeDrawer(); $("#modalHost").innerHTML = ""; }
+
+  function init() {
+    document.addEventListener("click", e => {
+      const a = e.target.closest("[data-act]");
+      if (a) { if (a.tagName === "BUTTON" && a.type === "submit") e.preventDefault(); const f = ACT[a.dataset.act]; if (f) f(a, e); return; }
+      if (e.target.closest("input, select, textarea, label")) return;
+      const t = e.target.closest("[data-trace]");
+      if (t) openTrace(t.dataset.trace);
+    });
+    document.addEventListener("submit", e => { if (e.target.dataset.actForm === "chat") { e.preventDefault(); ACT.chatSend(null, e); } });
+    document.addEventListener("change", e => { const el = e.target.closest("[data-input]"); if (el && INPUT[el.dataset.input]) INPUT[el.dataset.input](el); });
+    document.addEventListener("keydown", e => { if (e.key === "Enter" && e.target.matches("[data-input='val'], [data-input='sweep']")) e.target.blur(); if (e.key === "Enter" && e.target.id === "eqEdit") ACT.eqApply({ dataset: { id: e.target.dataset.eqId } }); if (e.key === "Escape" && S.drawer && !document.body.classList.contains("touring")) closeDrawer(); });
+    document.addEventListener("input", e => { const el = e.target.closest("[data-live]"); if (el && LIVE_INPUT[el.dataset.live]) LIVE_INPUT[el.dataset.live](el); });
+    document.addEventListener("mouseover", e => hiFrom(e.target.closest && e.target.closest("[data-var],[data-obj],[data-eq],[data-asm]")));
+    document.addEventListener("mousemove", chartHover);
+    document.addEventListener("mouseleave", () => hiFrom(null));
+    $("#drawerClose").addEventListener("click", closeDrawer);
+    $("#themeBtn").addEventListener("click", () => { const dark = S.theme === "dark" || (S.theme === "system" && matchMedia("(prefers-color-scheme: dark)").matches); S.theme = dark ? "light" : "dark"; store.set("theme", S.theme); render(); });
+    $("#aiBtn").addEventListener("click", aiSettings);
+    $("#resetBtn").addEventListener("click", () => { reset(); render(); toast("Started over"); });
+    $("#demoBtn").addEventListener("click", () => window.TOUR && TOUR.start());
+    TESTS = C.selfTest();
+    log("system", "Opened Prelab", `${TESTS.filter(t => t.ok).length}/${TESTS.length} solver self-tests pass`);
+    render();
+  }
+
+  // the guided demo drives the real screens through these
+  const story = { instantExtract, instantModel, approve, setVal, derive, runSim, animateSweep, revise, chatAsk, play, frame, analyze, reset, stage, validation, sweep, sim };
+  return { S, render, go, init, toast, openTrace, closeDrawer, log, story, AI, val };
+})();
+/*@@TOUR@@*/
+APP.init();
 </script>
 </body>
 </html>
