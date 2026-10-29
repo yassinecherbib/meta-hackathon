@@ -252,6 +252,7 @@ body.touring .ov-dash { filter: grayscale(1); opacity: .55; pointer-events: none
 .eq .sqrt > .rad { border-top: 1px solid currentColor; padding: 0 .12em; margin-top: .1em; }
 .eq .sqrt > .sym { font-size: 1.1em; }
 .eq sup { font-size: .68em; }
+.eq > sup { position: relative; top: -.55em; } /* flex items ignore vertical-align */
 .eq .d { font-style: normal; }
 .eq .paren { font-weight: 300; }
 .eq.big { font-size: 1.5rem; }
@@ -1587,7 +1588,7 @@ USER    <approved extraction JSON>`
     set("dLine", { x1: bx, y1: by, x2: bx + tx * dl, y2: by + ty * dl, opacity: b > 0 && Math.abs(om) > .05 ? 1 : 0 });
     set("dLab", { x: bx + tx * dl - 18, y: by + ty * dl - 8, opacity: b > 0 && Math.abs(om) > .05 ? 1 : 0 });
     const lt = r.lin[i], lx = G.px + G.R * Math.sin(lt), ly = G.py + G.R * Math.cos(lt);
-    set("linRod", { x2: lx, y2: ly }); set("linBob", { cx: lx, cy: ly }); set("linLab", { x: lx - 30, y: ly - bobR - 6 });
+    set("linRod", { x2: lx, y2: ly }); set("linBob", { cx: lx, cy: ly }); set("linLab", { x: lx > G.px ? lx - bobR - 70 : lx + bobR + 6, y: ly - bobR - 6 });
     const cl = document.getElementById("clockLab"); if (cl) cl.textContent = `T = ${fx(r.T, 3)} s`;
     const hud = document.getElementById("hud");
     if (hud) hud.innerHTML = `<span>t = ${fx(r.t[i], 2)} s</span><span><span class="v">θ</span> = ${fx(th * 180 / Math.PI, 1)}°</span><span><span class="v">ω</span> = ${fx(om, 2)} rad/s</span>`;
@@ -1622,7 +1623,7 @@ USER    <approved extraction JSON>`
     const exact = []; for (let a = 0; a <= Math.max(cfg.to, 60) + 1e-9; a += 0.5) exact.push([a, C.exactPeriodRatio(a * Math.PI / 180)]);
     const benchPts = C.DATASETS.D1.points.map(([a, T]) => [a, T / (2 * Math.PI * Math.sqrt(1 / 9.80665))]);
     const xr = [0, Math.max(cfg.to, 60) + 2];
-    const main = chart("ch-val", { title: "Period ratio T/T₀ against the release amplitude", wide: true, w: 760, h: 300, x: { label: "θ₀ (°)", range: xr, fmt: v => fx(v, 0) }, y: { label: "T / T₀", range: [0.99, Math.max(1.08, ...pts.map(p => p.ratio)) + .005], fmt: v => fx(v, 2) }, tipFmt: v => fx(v, 5),
+    const main = chart("ch-val", { title: "Period ratio T/T₀ against the release amplitude", wide: true, w: 1160, h: 380, x: { label: "θ₀ (°)", range: xr, fmt: v => fx(v, 0) }, y: { label: "T / T₀", range: [0.99, Math.max(1.08, ...pts.map(p => p.ratio)) + .005], fmt: v => fx(v, 2) }, tipFmt: v => fx(v, 5),
       bands: [{ y0: 1 - eps, y1: 1 + eps, label: `claim: within ±${val("eps")}%`, legend: "claimed band" }],
       vmarks: va && va.th ? [{ x: va.th, label: `leaves the band at ${fx(va.th, 1)}°` }] : [],
       series: [{ name: "R1 exact", color: "var(--series-2)", pts: exact, width: 5, opacity: .45 }, { name: "D1 bench (±1σ)", color: "var(--series-3)", kind: "dots", pts: benchPts, err: benchPts.map(() => C.DATASETS.D1.sigma / (2 * Math.PI * Math.sqrt(1 / 9.80665))), r: 3.5 }, { name: "simulation", color: "var(--series-1)", kind: "both", pts: pts.map(p => [p.a, p.ratio]), r: 3.5 }] });
@@ -2045,8 +2046,356 @@ USER    <approved extraction JSON>`
   const story = { instantExtract, instantModel, approve, setVal, derive, runSim, animateSweep, revise, chatAsk, play, frame, analyze, reset, stage, validation, sweep, sim };
   return { S, render, go, init, toast, openTrace, closeDrawer, log, story, AI, val };
 })();
-/*@@TOUR@@*/
+/* ===================================================================================
+   GUIDED DEMO: three slides, the steps through the app, a closing slide.
+   Keys: → / Space next · ← back · P narrator window · T text only · Esc ends · D starts.
+   Each step sets up its own state in `before` (so ← and #demo=N work), plays its clicks
+   once in `after` with a visible cursor that presses the real buttons, and `via` are the
+   clicks that lead here from the previous step (played only when going forward).
+   =================================================================================== */
+const TOUR = (() => {
+  "use strict";
+  const A = APP, S = A.S, X = A.story;
+  const $ = s => document.querySelector(s);
+  const wait = ms => new Promise(r => setTimeout(r, ms));
+  const IS_PRESENTER = location.hash === "#presenter";
+  const fx = (x, d) => Number.isFinite(x) ? x.toFixed(d) : "—";
+
+  // each step sets up the state it needs, so stepping back and jumping in are safe
+  const E = {
+    ex: () => X.instantExtract(),
+    edited: () => { E.ex(); if (!S.edits.L) X.setVal("L", 0.994); if (!S.edits.m) X.setVal("m", 0.5); if (!S.approved) X.approve(); },
+    model: () => { E.edited(); X.instantModel(); },
+    sim: () => { E.model(); if (A.val("theta0") !== 60) X.setVal("theta0", 60); S.simRan = true; },
+    sweep: () => { E.sim(); if (!S.sweepRan) { S.sweepPartial = null; S.sweepRan = true; } }
+  };
+  async function typeInto(el, text, ms = 18) {
+    if (!el) return;
+    el.focus();
+    for (const ch of text) { el.value += ch; el.dispatchEvent(new Event("input", { bubbles: true })); if (el.tagName === "TEXTAREA") el.scrollTop = el.scrollHeight; await wait(ms); }
+  }
+  async function setField(sel, text) {
+    const el = $(sel); if (!el) return;
+    el.focus(); el.select(); await wait(250); el.value = "";
+    await typeInto(el, text, 90);
+    await wait(250);
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+
+  const SLIDES = [
+    { title: "Welcome", script: "Hi. This is Prelab. In one sentence: before a scientist spends weeks and thousands on an experiment, Prelab runs the experiment as a simulation, straight from the hypothesis.",
+      html: () => `<div class="slide"><div class="logo">∂</div><h1>Prelab</h1><p class="tagline">Run the experiment before the experiment.</p></div>` },
+    { title: "The problem", script: "Today a hypothesis goes straight to the bench. You design a rig, buy the parts, run the trials. And months later you find out the idea was flawed, often because of an assumption nobody wrote down.",
+      html: () => `<div class="slide"><span class="kicker">The problem</span><h2>Months in the lab.<br>Then the hypothesis fails.</h2><div class="pain">
+        <div><span class="ic">📐</span><b>Design the rig</b><span>weeks</span></div><div><span class="ic">🧾</span><b>Buy the parts</b><span>thousands</span></div>
+        <div><span class="ic">🔬</span><b>Run the trials</b><span>days to months</span></div><div><span class="ic">💥</span><b>Find the flaw</b><span>too late</span></div></div>
+        <div class="pain-bar">The flaw was in the assumptions all along.</div></div>` },
+    { title: "Our solution", script: "Prelab turns the hypothesis into JSON: variables, units, assumptions. The AI reasons its way to the equations, in the open. A numerical solver, not the language model, computes. Trusted data validates the model. And every number traces back to a sentence.",
+      html: () => `<div class="slide"><span class="kicker">Our solution</span><h1>Prelab</h1><div class="flow">
+        <div>Hypothesis<small>plain words</small></div><i>→</i><div>Variables<small>JSON</small></div><i>→</i><div>Equations<small>chain of thought</small></div><i>→</i><div>Solver<small>RK4</small></div><i>→</i><div>Trusted data<small>validation</small></div><i>→</i><div>Verdict<small>report</small></div></div>
+        <div class="promises"><div><span class="ic">🤖</span>AI structures and reasons</div><div><span class="ic">🧑‍🔬</span>You approve and edit</div><div><span class="ic">∫</span>A solver computes</div><div><span class="ic">🔗</span>Every number traces back</div></div></div>` },
+    { title: "Thank you", script: "Before: months at the bench to learn an assumption was wrong. After: one session, every variable defined, every equation traced, every number computed. Test the idea, not the budget. Thank you.",
+      html: () => `<div class="slide"><span class="kicker">Prelab</span><h1 style="font-size:clamp(2.2rem,5.5vw,4.6rem)">Test the idea,<br>not the budget.</h1><p class="tagline">Hypothesis in, verdict out: every variable defined, every equation traced, every number computed.</p><h2 style="color:var(--accent)">Thank you!</h2></div>` }
+  ];
+
+  const STEPS = [
+    { title: "The pipeline", screen: "overview", sel: '[data-tour="pipeline"]', before: () => X.reset(),
+      after: async alive => { await wait(600); for (let i = 1; i <= 6; i++) { if (!alive()) return; await cur.move(`.pipe-step:nth-child(${i})`, { rest: 150 }); } },
+      say: "**Six stages, one session:** from a sentence to a verdict, before anything is built.",
+      script: "This is the pipeline: hypothesis, variables, equations, simulation, validation, verdict. The AI does the first half, a solver does the second, and the scientist approves in between." },
+    { title: "The hypothesis", screen: "hypothesis", sel: '[data-tour="hypinput"]', via: [{ sel: '.pipe-step[data-screen="hypothesis"]' }], before: () => { if (S.ex || S.extracting) X.reset(); },
+      after: async alive => { await wait(500); if (!alive() || S.hyp) return; await cur.click("#hypText"); if (!alive()) return; await typeInto($("#hypText"), CORE.EXAMPLE_HYPOTHESIS, 12); S.hyp = $("#hypText") ? $("#hypText").value : S.hyp; },
+      say: "**A scientist's hypothesis**, in plain words: a 1 m pendulum keeps time within 1% for any swing up to 60°.",
+      script: "Here is our scientist. Her seismometer uses a one-metre pendulum as its clock, and she claims its period stays within one percent of the textbook formula for any swing up to sixty degrees. If that's true, the firmware needs no correction." },
+    { title: "Structured as JSON", screen: "extract", sel: '[data-tour="json"]', noZoom: true, via: [{ sel: "#analyzeBtn" }],
+      before: () => { if (!S.ex && !S.extracting) E.ex(); },
+      after: async alive => { await until(() => !S.extracting, 15000); if (!alive()) return; spotOn('[data-tour="json"]', true); await wait(400); if (alive()) await cur.hover('.var-row[data-var="L"]', 900); if (alive()) await cur.hover('#jsonView .blk[data-var="L"]', 900, { rest: 0 }); },
+      say: "**The AI structures it as JSON:** the claim, every variable with a unit, a definition and the sentence it came from.",
+      script: "The AI reads it and returns JSON in a fixed schema: the claim, thirteen variables with units, definitions and sources, and the assumptions. Hover a variable and it lights up in the text, the table and the JSON at once." },
+    { title: "A hidden assumption", screen: "extract", sel: '[data-tour="a3"]', before: () => E.ex(),
+      after: async alive => { await wait(700); if (!alive()) return; await cur.hover('[data-tour="a3"] b', 1500); if (!alive()) return; spotOn('[data-tour="hypquote"]', false); await cur.hover('.hyp-quote mark[data-var="T0"]', 1200); },
+      say: "**It surfaces what was never written down:** 2π√(L/g) only holds for small swings. That is exactly what the claim puts to the test.",
+      script: "And it lists what she never wrote down. The most important one: the formula two pi root L over g is only exact for small angles. That's assumption A3, and it's precisely what the claim is testing." },
+    { title: "Edit & approve", screen: "extract", sel: '[data-tour="vars"]', noZoom: true, before: () => { E.ex(); },
+      after: async alive => { if (S.approved) return; await wait(600); if (!alive()) return;
+        if (!S.edits.L) { await cur.click("#val-L"); if (!alive()) return; await setField("#val-L", "0.994"); if (!alive()) return; }
+        if (!S.edits.m) { await cur.click("#val-m"); if (!alive()) return; await setField("#val-m", "0.5"); if (!alive()) return; }
+        await wait(400); await cur.click('[data-act="approve"]'); },
+      say: "**The scientist stays in control:** the measured rod length, the real brass bob, then one approval.",
+      script: "The scientist stays in charge. She puts in her measured rod length, 0.994 metres, and her brass bob, half a kilo. Both edits are marked in the JSON. Then she approves." },
+    { title: "Chain of thought", screen: "model", sel: '[data-tour="cot"]', noZoom: true, via: [{ sel: '.page-head [data-screen="model"]' }], before: () => E.edited(),
+      after: async alive => { if (!S.model && !S.deriving) { await wait(500); if (!alive()) return; await cur.click('[data-act="derive"]'); }
+        await until(() => !S.deriving, 30000); if (!alive()) return; spotOn("#cot-S5", false); await cur.hover("#cot-S5 .cot-title", 1500); },
+      say: "**Reasoning in the open:** step by step from torques to equations. It refuses to simplify sin θ, because that is what is being tested.",
+      script: "Now the AI reasons its way to the equations, and you can read every step: the torque, the drag term, and the key decision. It does not simplify sine theta, because a simulation that assumes the formula would just confirm it." },
+    { title: "Six guards", screen: "model", sel: '[data-tour="guards"]', before: () => E.model(),
+      after: async alive => { await wait(600); for (const g of [2, 5, 6]) { if (!alive()) return; await cur.hover(`[data-tour="guards"] .guard:nth-child(${g}) b`, 900); } },
+      say: "**Six deterministic checks** before any number is computed: symbols defined, units consistent, quotes verbatim, solver converged, energy conserved.",
+      script: "Before anything runs, six checks in plain code: every symbol defined, every equation dimensionally consistent, every quote word for word in the hypothesis, values physical, the solver converged, and energy conserved." },
+    { title: "Trace a symbol", screen: "model", sel: '[data-tour="equations"]', noZoom: true, before: () => { E.model(); A.closeDrawer(); },
+      after: async alive => { await wait(600); if (!alive()) return; await cur.hover('.eq-card[data-eq="E2"]', 900); if (!alive()) return;
+        await cur.click('.eq-card[data-eq="E2"] .v[data-var="L"]'); if (!alive()) return; spotOn("#drawer", true); await wait(800); if (alive()) await cur.hover("#drawerBody .trail-step:nth-child(3)", 1000); },
+      say: "**Every symbol traces back:** click L for its definition, the sentence it came from, the scientist's edit, and every equation and object that uses it.",
+      script: "Every symbol is clickable. L opens its trail: the definition, the sentence it came from, the AI's JSON, her edit, and every equation and scene object that uses it." },
+    { title: "Ask why", screen: "model", sel: '[data-tour="chat"]', noZoom: true, before: () => { E.model(); A.closeDrawer(); },
+      after: async alive => { if (S.chat.length) return; await wait(600); if (!alive()) return; await cur.click("#chatInput"); if (!alive()) return;
+        await typeInto($("#chatInput"), CORE.CHAT[0].q, 22); if (!alive()) return; await cur.click('[data-act="chatSend"]');
+        await until(() => !S.chatBusy, 8000); if (alive()) await cur.hover("#chatLog .ref-chip", 900); },
+      say: "**And you can simply ask why.** Every answer cites the step, the equation or the check it relies on.",
+      script: "And she can simply ask why. The answer points to the reasoning step and the equation it relies on, one click away." },
+    { title: "Simulate", screen: "simulate", sel: '[data-tour="runsim"], [data-tour="scene"]', via: [{ sel: '#rail [data-screen="simulate"]' }], before: () => { E.model(); A.closeDrawer(); if (A.val("theta0") !== 60) X.setVal("theta0", 60); },
+      after: async alive => { if (!S.simRan) { await wait(600); if (!alive()) return; await cur.click('[data-act="runSim"]'); if (!alive()) return; spotOn('[data-tour="scene"]', true); }
+        else X.play(true); await wait(2600); if (alive()) await cur.hover("#linBob", 1600); },
+      say: "**The solver takes over,** not the language model: RK4 integrates the full equation. The dashed bob is the hypothesis' formula, drifting ahead.",
+      script: "From here on the language model is out. A Runge–Kutta solver integrates the full equation. The dashed bob is what the hypothesis predicts. Watch it pull ahead of the real swing." },
+    { title: "Object → equations", screen: "simulate", sel: '[data-tour="scene"]', noZoom: true, before: () => { E.sim(); A.closeDrawer(); X.play(true); },
+      after: async alive => { await wait(900); if (!alive()) return; await cur.click("#bobC"); if (!alive()) return; spotOn("#drawer", true); await wait(600); if (alive()) await cur.hover("#drawerBody .trail-step:nth-child(2)", 1200); },
+      say: "**And the other way round:** click the bob to see m, θ, ω and the equations that move it.",
+      script: "It works the other way round too. Click the bob in the scene and you get its variables and the equations that move it." },
+    { title: "Every value is live", screen: "simulate", sel: '[data-tour="sliders"]', noZoom: true, before: () => { E.sim(); A.closeDrawer(); X.play(true); },
+      after: async alive => { await wait(700); const sl = () => document.querySelector('input[type=range][data-sym="theta0"]'); if (!alive() || !sl()) return; await cur.move(sl());
+        for (const v of [52, 44, 36, 28, 20]) { if (!alive() || !sl()) return; sl().value = v; sl().dispatchEvent(new Event("input", { bubbles: true })); await wait(380); }
+        await wait(500); if (!alive()) return; spotOn(".sim-grid .callout", false); await cur.hover(".sim-grid .callout b", 1600); },
+      say: "**Every value is live:** drag θ₀ down to 20° and the swing, the graphs and the check at that amplitude update at once.",
+      script: "Every value is live. Drag the amplitude down to twenty degrees: the scene, the graphs and the check update immediately, and at twenty degrees the claim holds." },
+    { title: "Validate", screen: "validate", sel: '[data-tour="sweep"], [data-tour="valchart"]', noZoom: true, via: [{ sel: '#rail [data-screen="validate"]' }], before: () => { E.sim(); X.play(false); },
+      after: async alive => { if (!S.sweepRan) { await wait(600); if (!alive()) return; await cur.click('[data-act="sweep"]'); await until(() => S.sweepRan, 20000); }
+        if (!alive()) return; spotOn('[data-tour="valchart"]', false); await wait(500); if (alive()) await cur.hover("#ch-val .mark-lab", 1500); },
+      say: "**Validated against trusted data:** the exact elliptic-integral solution and bench measurements. The model reproduces both.",
+      script: "Then the solver sweeps the amplitude from five to sixty degrees and checks itself against trusted data: the exact closed-form solution, and bench measurements. It matches both, so we can trust what it says about the claim." },
+    { title: "Verdict", screen: "validate", sel: '[data-tour="verdict"]', before: () => E.sweep(),
+      after: async alive => { await wait(700); for (let i = 1; i <= 4; i++) { if (!alive()) return; await cur.hover(`[data-tour="metrics"] .metric:nth-child(${i}) .val`, 700); } },
+      say: () => { const va = X.validation(); return va ? `**Rejected.** The period leaves the 1% band at ${fx(va.th, 1)}°; at 60° it is ${fx(va.worst.dev * 100, 1)}% off. Found in milliseconds, not after building the rig.` : "**The verdict.**"; },
+      script: "And the verdict: rejected. The period leaves the one-percent band at about twenty-three degrees, and at sixty it is more than seven percent off. Learned in milliseconds instead of after building the rig." },
+    { title: "Report", screen: "report", sel: '[data-tour="revisions"]', via: [{ sel: '#rail [data-screen="report"]' }], before: () => { E.sweep(); if (S.revised) { S.sweepCfg = S.revised.prev; S.revised = null; } },
+      after: async alive => { await wait(800); if (!alive()) return; await cur.click('[data-act="revise"]'); if (!alive()) return; spotOn('[data-tour="verdict"]', false); await wait(1600); if (alive()) await cur.hover('.page-head [data-act="download"]', 900); },
+      say: "**A revised hypothesis, retested on the spot,** and a sealed run bundle anyone can reproduce.",
+      script: "The report proposes revised hypotheses computed from the sweep. One click retests the narrower claim, and it holds. Everything goes into a sealed run bundle anyone can reproduce." }
+  ];
+  const SEQ = [...SLIDES.slice(0, 3).map((_, i) => ({ slide: i })), ...STEPS.map((_, i) => ({ step: i })), { slide: 3 }];
+  const beat = p => { const it = SEQ[p]; return it.slide != null ? SLIDES[it.slide] : STEPS[it.step]; };
+  const sayOf = b => typeof b.say === "function" ? b.say() : b.say;
+  const secOf = b => Math.max(5, Math.round(b.script.split(/\s+/).length / 2.3)); // 138 words a minute
+  const DONE_BY = SEQ.reduce((acc, _, p) => (acc.push((acc[p - 1] || 0) + secOf(beat(p))), acc), []);
+  const mmss = t => `${Math.floor(t / 60)}:${String(Math.round(t) % 60).padStart(2, "0")}`;
+  const beatLabel = p => { const it = SEQ[p]; return it.slide != null ? `Slide ${it.slide + 1}` : `Step ${it.step + 1}/${STEPS.length}`; };
+  const capHtml = t => String(t || "").replace(/\*\*(.+?)\*\*/g, "<b>$1</b>"); // say texts are our own literals
+
+  let pos = -1, token = 0;
+  const host = () => $("#tourHost");
+  function placeCap(f) {
+    const cap = document.getElementById("tourCap"); if (!cap) return;
+    const w = cap.offsetWidth, h = cap.offsetHeight, topB = $("#bar").getBoundingClientRect().bottom + 10, botB = innerHeight - 16;
+    let left, top;
+    if (!f) { left = (innerWidth - w) / 2; top = botB - h - 60; }
+    else {
+      left = Math.min(Math.max(16, f.left + 20), innerWidth - w - 16);
+      top = f.top - h - 14 >= topB ? f.top - h - 14 : f.bottom + 14 + h <= botB - 50 ? f.bottom + 14 : Math.max(topB, f.top + 14);
+    }
+    cap.style.transform = `translate(${Math.round(left)}px, ${Math.round(top)}px)`; cap.classList.add("on");
+  }
+  function bar(i) {
+    host().innerHTML = `<div class="tour-spot" id="tourSpot" style="opacity:0"></div><div class="tour-cap" id="tourCap" role="status" aria-live="polite"><p class="tour-say">${capHtml(sayOf(STEPS[i]))}</p></div>
+      <div class="tour-bar" id="tourBar"><div class="tour-ctrl"><span class="n">${i + 1}/${STEPS.length}</span><button class="btn" data-tour-act="prev" aria-label="Back">‹</button><button class="btn primary" data-tour-act="next" aria-label="Next">›</button><button class="btn ghost" data-tour-act="narrator" title="Narrator window (P)">Narrator</button><button class="btn ghost" data-tour-act="end" aria-label="End the demo">✕</button></div></div>`;
+  }
+  function slide(i) {
+    host().innerHTML = `<div class="slides" data-tour-act="next">${SLIDES[i].html()}<div class="slide-foot"><span class="slide-dots">${SLIDES.map((_, k) => `<i class="${k === i ? "on" : ""}"></i>`).join("")}</span><span><span class="kbd">←</span> <span class="kbd">→</span> navigate · <span class="kbd">P</span> narrator · <span class="kbd">Esc</span> end</span></div></div>`;
+  }
+
+  /* ---------- spotlight: frames the target and keeps following it ---------- */
+  let spotSel = null, spotEl = null, followUntil = 0, raf = 0;
+  const reduced = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const isFixed = n => !!n.closest(".modal, #drawer, #bar");
+  function place(el, sp) {
+    const r = el.getBoundingClientRect(), fixed = isFixed(el);
+    const topB = fixed ? 4 : $("#bar").getBoundingClientRect().bottom + 4, botB = innerHeight - 4;
+    const top = Math.max(topB, r.top - 6), bottom = Math.min(botB, r.bottom + 6);
+    Object.assign(sp.style, { opacity: bottom > top + 8 ? "1" : "0", left: Math.max(4, r.left - 6) + "px", top: top + "px", width: Math.min(innerWidth - 8, r.width + 12) + "px", height: Math.max(0, bottom - top) + "px" });
+    placeCap(bottom > top + 8 ? { left: Math.max(4, r.left - 6), top, bottom } : null);
+  }
+  function respot() {
+    const sp = document.getElementById("tourSpot"), dlg = document.querySelector("#modalHost .modal");
+    if (sp && dlg) { place(dlg, sp); return; }
+    if (!sp || !spotSel) return;
+    if (!spotEl || !document.contains(spotEl)) spotEl = document.querySelector(spotSel);
+    if (spotEl) place(spotEl, sp); else { sp.style.opacity = "0"; placeCap(null); }
+  }
+  function follow() { cancelAnimationFrame(raf); const tick = () => { respot(); if (performance.now() < followUntil) raf = requestAnimationFrame(tick); }; tick(); }
+  function spotOn(sel, keepScroll, zoomIn) {
+    const sp = document.getElementById("tourSpot"), main = $("#main");
+    spotSel = sel; spotEl = sel ? document.querySelector(sel) : null;
+    main.style.transition = "none"; main.style.transform = ""; void main.offsetWidth;
+    if (!sp) return;
+    if (!spotEl) { sp.style.opacity = "0"; placeCap(null); main.style.transition = ""; return; }
+    const still = reduced(), fixed = isFixed(spotEl);
+    if (!keepScroll && !fixed) {
+      const r = spotEl.getBoundingClientRect(), top = $("#bar").offsetHeight, room = innerHeight - top - 70;
+      const capH = (($("#tourCap") || { offsetHeight: 0 }).offsetHeight || 80) + 28, off = r.height + capH < room ? Math.max(capH, (room - r.height + capH) / 2) : 12;
+      window.scrollTo({ top: Math.max(0, scrollY + r.top - top - off), behavior: still ? "auto" : "smooth" });
+    }
+    if (zoomIn && !fixed && innerWidth >= 900) {
+      const r = spotEl.getBoundingClientRect(), mr = main.getBoundingClientRect();
+      main.style.transformOrigin = `${r.left + r.width / 2 - mr.left}px ${r.top + r.height / 2 - mr.top}px`;
+      main.style.transition = still ? "none" : ""; main.style.transform = "scale(1.03)";
+    } else main.style.transition = still ? "none" : "";
+    followUntil = performance.now() + 1400; follow();
+  }
+
+  /* ---------- the cursor: glides to each target and presses the real control ---------- */
+  const CURSOR_SVG = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 2.5v17.2l4.6-4.3 2.9 6.6 3-1.3-2.9-6.5 6.3-.4z" fill="#1d1d1f" stroke="#fff" stroke-width="1.6" stroke-linejoin="round"/></svg>`;
+  const until = (test, ms = 10000) => new Promise(done => { const t0 = performance.now(), tick = () => { if (test() || performance.now() - t0 > ms) done(); else setTimeout(tick, 60); }; tick(); });
+  const cur = (() => {
+    let el = null, x = innerWidth / 2, y = innerHeight * .6;
+    const find = t => typeof t === "string" ? document.querySelector(t) : t;
+    function node() {
+      if (!el || !document.body.contains(el)) { el = document.createElement("div"); el.className = "tour-cursor"; el.innerHTML = CURSOR_SVG; document.body.appendChild(el); el.style.transform = `translate(${x - 3}px, ${y - 3}px)`; void el.offsetWidth; }
+      el.classList.add("on"); return el;
+    }
+    async function settle(get) { let last = get(), same = 0; const t0 = performance.now(); while (performance.now() - t0 < 1500) { await wait(50); const v = get(); if (Math.abs(v - last) < .5) { if (++same >= 3) break; } else same = 0; last = v; } }
+    function glide(nx, ny) {
+      const ms = Math.round(Math.min(1200, Math.max(500, 420 + Math.hypot(nx - x, ny - y) * .8)));
+      x = nx; y = ny; const c = node(); c.style.setProperty("transition-duration", `${ms}ms, .25s`, "important"); c.style.transform = `translate(${x - 3}px, ${y - 3}px)`;
+      return ms;
+    }
+    function scrollBox(n) { for (let p = n.parentElement; p && p !== document.body; p = p.parentElement) { const o = getComputedStyle(p).overflowY; if ((o === "auto" || o === "scroll") && p.scrollHeight > p.clientHeight + 2) return p; } return null; }
+    async function scrollTo(n) {
+      if (!n || isFixed(n)) { if (n && n.closest("#drawer")) { const box = scrollBox(n); if (box) { const r = n.getBoundingClientRect(), b = box.getBoundingClientRect(); if (r.top < b.top || r.bottom > b.bottom) { box.scrollTo({ top: box.scrollTop + r.top - b.top - 40, behavior: "smooth" }); await settle(() => box.scrollTop); } } } return; }
+      const box = scrollBox(n);
+      if (box && !n.closest(".rail")) { const r = n.getBoundingClientRect(), b = box.getBoundingClientRect(); if (r.top < b.top + 4 || r.bottom > b.bottom - 4) { box.scrollTo({ top: Math.max(0, box.scrollTop + r.top - b.top - Math.max(8, (b.height - r.height) / 2)), behavior: "smooth" }); await settle(() => box.scrollTop); } }
+      if (n.closest(".rail")) return;
+      const r = n.getBoundingClientRect(), topB = $("#bar").offsetHeight, room = innerHeight - topB - 70;
+      if (r.top < topB + 8 || r.bottom > innerHeight - 70) { window.scrollTo({ top: Math.max(0, scrollY + r.top - topB - (r.height > room - 24 ? 12 : (room - r.height) / 2)), behavior: "smooth" }); await settle(() => scrollY); }
+    }
+    async function move(t, o = {}) {
+      let n = find(t); if (!n) return null;
+      await scrollTo(n);
+      if (typeof t === "string" && !document.contains(n)) n = find(t); if (!n) return null;
+      const r = n.getBoundingClientRect(); if (!r.width && !r.height) return null;
+      document.querySelectorAll(".cur-hover").forEach(e => e.classList.remove("cur-hover")); n.classList.add("cur-hover");
+      n.dispatchEvent(new MouseEvent("mouseover", { bubbles: true })); // the hover tracing lights up as the cursor arrives
+      const ms = glide(r.left + (r.width > 140 ? Math.min(r.width * .3, 70) : r.width / 2), r.top + Math.min(r.height / 2, 22));
+      await wait(ms + (o.rest != null ? o.rest : 220));
+      return n;
+    }
+    async function click(t, o = {}) {
+      let n = await move(t, o); if (!n) return false;
+      if (typeof t === "string" && !document.contains(n)) n = find(t); if (!n) return false;
+      const c = node(); c.classList.add("down");
+      const rp = document.createElement("span"); rp.className = "tour-ripple"; rp.style.left = x + "px"; rp.style.top = y + "px"; document.body.appendChild(rp); setTimeout(() => rp.remove(), 700);
+      await wait(200); c.classList.remove("down");
+      if (o.run) o.run(); else if (n.matches("input, textarea")) n.focus(); else if (typeof n.click === "function") n.click(); else n.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      await wait(o.after != null ? o.after : 380);
+      return true;
+    }
+    async function hover(t, ms = 900, o) { const n = await move(t, o); if (n) await wait(ms); return !!n; }
+    const hide = () => { if (el) el.classList.remove("on"); };
+    const remove = () => { if (el) el.remove(); el = null; document.querySelectorAll(".cur-hover").forEach(e => e.classList.remove("cur-hover")); };
+    return { move, click, hover, hide, remove };
+  })();
+
+  /* ---------- the narrator window (a pop-up of this same file, #presenter) ---------- */
+  let presenter = null, manualText = false, chan = null, lastCmd = null;
+  try { chan = new BroadcastChannel("prelab-tour"); } catch (e) { chan = null; }
+  const narratorOpen = () => !!(presenter && !presenter.closed);
+  const syncText = () => document.body.classList.toggle("textonly", manualText || narratorOpen());
+  const state = () => ({ type: "tour", pos, say: pos >= 0 ? sayOf(beat(pos)) || "" : "", id: Math.random() });
+  function send(msg) { try { if (narratorOpen()) presenter.postMessage(msg, "*"); } catch (e) { /* closed */ } try { if (chan) chan.postMessage(msg); } catch (e) { /* unsupported */ } }
+  function openNarrator() {
+    if (narratorOpen()) { presenter.focus(); return; }
+    presenter = window.open(location.href.split("#")[0] + "#presenter", "prelab-narrator", "width=960,height=720");
+    if (!presenter) { A.toast("Pop-up blocked: allow pop-ups for this file, then press P again."); return; }
+    syncText(); setTimeout(() => send(state()), 600);
+  }
+  function onCmd(d) {
+    if (!d || d.type !== "cmd" || d.id === lastCmd) return; // the same command can arrive twice (postMessage + BroadcastChannel)
+    lastCmd = d.id;
+    if (d.cmd === "hello") { send(state()); return; }
+    if (d.cmd === "next") return pos < 0 ? start() : show(pos + 1);
+    if (d.cmd === "prev") return show(pos - 1);
+    if (d.cmd === "end") return end();
+  }
+  function presenterMode() {
+    document.title = "Narrator · Prelab";
+    let at = -1, say = "", t0 = null;
+    const toMain = cmd => { const msg = { type: "cmd", cmd, id: Math.random() }; try { if (window.opener && !window.opener.closed) window.opener.postMessage(msg, "*"); } catch (e) { /* gone */ } try { if (chan) chan.postMessage(msg); } catch (e) { /* unsupported */ } };
+    const clock = () => { if (t0 == null) return "0:00"; const s = Math.floor((Date.now() - t0) / 1000); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; };
+    function paint() {
+      const b = at >= 0 ? beat(at) : null, next = at + 1 < SEQ.length ? beat(at + 1) : null;
+      document.body.innerHTML = `<div class="presenter"><div class="row between"><div class="stack" style="gap:4px"><span class="eyebrow">${at >= 0 ? `${at + 1} / ${SEQ.length} · ${beatLabel(at)}` : "Not started"}</span><h1>${b ? b.title : "Press Next to start"}</h1></div><span class="clock" id="pClock">${clock()}</span></div>
+        <div class="row"><button class="btn" data-p="prev">‹ Back</button><button class="btn primary" data-p="next">Next ›</button><button class="btn ghost" data-p="reset">Reset clock</button><button class="btn ghost" data-p="end">End</button></div>
+        ${say ? `<div class="callout accent"><b>On screen</b><span style="font-size:1.1rem">${capHtml(say)}</span></div>` : ""}
+        ${b ? `<p class="script">${b.script}</p><div class="muted">≈ ${secOf(b)} s · done by <b>${mmss(DONE_BY[at])}</b> · total ${mmss(DONE_BY[DONE_BY.length - 1])}</div>` : ""}
+        <div class="next">${next ? `Next: <b>${next.title}</b>` : "Last beat"}</div></div>`;
+    }
+    const onState = d => { if (!d || d.type !== "tour") return; if (d.pos >= 0 && t0 == null) t0 = Date.now(); at = d.pos; say = d.say; paint(); };
+    addEventListener("message", e => onState(e.data));
+    if (chan) chan.onmessage = e => onState(e.data);
+    document.addEventListener("click", e => { const b = e.target.closest("[data-p]"); if (!b) return; if (b.dataset.p === "reset") { t0 = Date.now(); paint(); } else toMain(b.dataset.p); });
+    document.addEventListener("keydown", e => { if (e.key === "ArrowRight" || e.key === " ") { e.preventDefault(); toMain("next"); } else if (e.key === "ArrowLeft") { e.preventDefault(); toMain("prev"); } });
+    setInterval(() => { const c = document.getElementById("pClock"); if (c) { c.textContent = clock(); c.classList.toggle("late", t0 != null && at >= 0 && (Date.now() - t0) / 1000 > DONE_BY[at] + 5); } }, 1000);
+    paint(); toMain("hello");
+  }
+
+  /* ---------- running the sequence ---------- */
+  function show(p) {
+    if (p < 0) return;
+    if (p >= SEQ.length) return end();
+    const from = pos;
+    pos = p; const my = ++token, alive = () => my === token && pos === p;
+    const item = SEQ[p], main = $("#main");
+    main.style.transition = "none"; main.style.transform = ""; spotSel = null; spotEl = null;
+    $("#modalHost").innerHTML = "";
+    syncText();
+    if (item.slide != null) { document.body.classList.add("on-slide"); cur.hide(); slide(item.slide); send(state()); return; }
+    document.body.classList.remove("on-slide");
+    const s = STEPS[item.step];
+    bar(item.step); send(state());
+    const enter = () => { if (s.before) s.before(); if (S.screen !== s.screen) A.go(s.screen); else A.render(); const cap = document.querySelector("#tourCap .tour-say"); if (cap) cap.innerHTML = capHtml(sayOf(s)); setTimeout(() => { if (!alive()) return; spotOn(s.sel, false, !s.noZoom); if (s.after) s.after(alive); }, 160); };
+    // going forward, the cursor first clicks the way here; Back and #demo=N jump straight in
+    const forward = from === p - 1 && SEQ[from] && SEQ[from].step != null;
+    if (!s.via || !forward) { if (!forward) A.closeDrawer(); return enter(); }
+    (async () => { A.closeDrawer(); await wait(200); for (const v of s.via) { if (!alive()) return; await cur.click(v.sel, { after: 380 }); } if (alive()) enter(); })();
+  }
+  function start(at) { X.reset(); A.render(); A.log("system", "Guided demo started", ""); document.body.classList.add("touring"); show(at || 0); }
+  function end() { token++; pos = -1; spotSel = null; host().innerHTML = ""; cur.remove(); const main = $("#main"); main.style.transform = ""; main.style.transition = ""; document.body.classList.remove("touring", "on-slide"); X.play(false); syncText(); A.render(); send(state()); }
+  function init() {
+    if (IS_PRESENTER) return presenterMode();
+    addEventListener("message", e => onCmd(e.data));
+    if (chan) chan.onmessage = e => onCmd(e.data);
+    setInterval(() => { if (presenter && presenter.closed) { presenter = null; syncText(); } }, 1000);
+    document.addEventListener("click", e => {
+      const b = e.target.closest("[data-tour-act]"); if (!b) return;
+      e.preventDefault(); e.stopPropagation();
+      ({ next: () => show(pos + 1), prev: () => show(pos - 1), end, narrator: openNarrator }[b.dataset.tourAct] || (() => { }))();
+    }, true);
+    document.addEventListener("keydown", e => {
+      const k = e.key;
+      // inside a text field only typing keys type; arrows and Esc still drive the demo
+      if (e.target.matches("input, textarea, select") && (pos < 0 || !["ArrowRight", "ArrowLeft", "PageDown", "PageUp", "Escape"].includes(k))) return;
+      if (k === "p" || k === "P") { e.preventDefault(); openNarrator(); return; }
+      if ((k === "d" || k === "D") && pos < 0) { e.preventDefault(); start(); return; }
+      if (pos < 0) return;
+      if (k === "ArrowRight" || k === " " || k === "PageDown") { e.preventDefault(); show(pos + 1); }
+      else if (k === "ArrowLeft" || k === "PageUp") { e.preventDefault(); show(pos - 1); }
+      else if (k === "t" || k === "T") { e.preventDefault(); manualText = !manualText; syncText(); }
+      else if (k === "Escape") { e.preventDefault(); end(); }
+    });
+    addEventListener("scroll", () => { if (pos >= 0) respot(); }, { passive: true });
+    addEventListener("resize", () => { if (pos >= 0) respot(); });
+    new MutationObserver(() => { if (pos >= 0 && spotSel) requestAnimationFrame(respot); }).observe($("#view"), { childList: true, subtree: true });
+    new MutationObserver(() => { if (pos >= 0) { followUntil = performance.now() + 700; follow(); } }).observe($("#modalHost"), { childList: true });
+    $("#drawer").addEventListener("transitionend", () => { if (pos >= 0) respot(); });
+    $("#main").addEventListener("transitionend", () => { if (pos >= 0) respot(); });
+    // #demo opens the demo, #demo=8 jumps to beat 8 (slides 1–3, steps, closing slide)
+    const m = location.hash.match(/^#demo(?:=(\d+))?$/);
+    if (m) setTimeout(() => start(Math.max(0, Math.min(SEQ.length, Number(m[1] || 1)) - 1)), 50);
+  }
+  return { start, end, init, show, STEPS, SLIDES, SEQ, get pos() { return pos; } };
+})();
+window.TOUR = TOUR; // the buttons in APP look it up on window
+
 APP.init();
+TOUR.init();
 </script>
 </body>
 </html>
