@@ -920,7 +920,7 @@ const CORE = (() => {
   const DATASETS = {
     R1: { id: "R1", kind: "reference", trust: "exact", name: "Exact solution (closed form)", formula: "T = 4√(L/g)·K(sin(θ0/2))", desc: "The exact period of the undamped pendulum, with K the complete elliptic integral of the first kind. Computed by the arithmetic–geometric mean, independently of the solver. Its values match the published tables (Abramowitz & Stegun, ch. 17). Assumes b = 0." },
     D1: { id: "D1", kind: "measured", trust: "illustrative", name: "Bench measurements, 1.000 m pendulum", desc: "Photogate timing of a brass bob on a 1.000 m rod, released from rest; mean of 10 swings, ±0.004 s (1σ). Illustrative dataset for this demo.", L: 1.0, g: 9.80665, sigma: 0.004,
-      points: [[5, 2.0069], [10, 2.0118], [15, 2.0162], [20, 2.0205], [25, 2.0297], [30, 2.0431], [35, 2.0556], [40, 2.0679], [45, 2.0851], [50, 2.1081], [55, 2.1293], [60, 2.1519]] }
+      points: [[5, 2.0059], [10, 2.0150], [15, 2.0186], [20, 2.0179], [25, 2.0281], [30, 2.0467], [35, 2.0584], [40, 2.0651], [45, 2.0821], [50, 2.1117], [55, 2.1309], [60, 2.1493]] }
   };
 
   /* ---------- self-tests (run in the page and in Node) ---------- */
