@@ -1,0 +1,62 @@
+{
+  "schema": "prelab.dataset/0.1",
+  "id": "D1-pendulum-bench",
+  "kind": "table",
+  "title": "Bench measurements, 1.000 m pendulum",
+  "trust": "illustrative",
+  "tags": [
+    "pendulum",
+    "oscillation",
+    "period",
+    "amplitude",
+    "classical mechanics"
+  ],
+  "description": "Photogate timing of a brass bob on a 1.000 m rod, released from rest; mean of 10 swings per amplitude. Illustrative dataset made for the Prelab demo: it is not a real measurement and can never validate a model on its own.",
+  "columns": [
+    {
+      "name": "theta0_deg",
+      "quantity": "release amplitude",
+      "unit": "deg",
+      "role": "independent"
+    },
+    {
+      "name": "T_s",
+      "quantity": "period",
+      "unit": "s",
+      "role": "measured",
+      "sigma": 0.004
+    }
+  ],
+  "fixed": [
+    {
+      "name": "L",
+      "quantity": "pendulum length",
+      "unit": "m",
+      "value": 1
+    },
+    {
+      "name": "g",
+      "quantity": "gravitational acceleration",
+      "unit": "m/s²",
+      "value": 9.80665
+    },
+    {
+      "name": "rod_mass_ratio",
+      "quantity": "rod mass divided by bob mass",
+      "unit": "1",
+      "value": 0.03
+    }
+  ],
+  "assumptions": [
+    "released from rest",
+    "periods averaged over 10 swings"
+  ],
+  "provenance": {
+    "source": "illustrative, generated for the Prelab demo",
+    "citation": "none: not a real measurement",
+    "license": "CC0",
+    "sha256": "480a95714f262e81bb1c1203c3a9f74a2abc7d29f8e0c4dd9ef8bb00e5e92a30",
+    "curator": "Prelab demo",
+    "curated_on": "2026-10-29"
+  }
+}

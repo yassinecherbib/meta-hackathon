@@ -1,0 +1,114 @@
+{
+  "schema": "prelab.dataset/0.1",
+  "id": "R1-pendulum-exact",
+  "kind": "analytic",
+  "title": "Exact period of the undamped simple pendulum",
+  "trust": "analytic",
+  "tags": [
+    "pendulum",
+    "oscillation",
+    "period",
+    "amplitude",
+    "nonlinear",
+    "classical mechanics",
+    "elliptic integral"
+  ],
+  "description": "Closed-form period of a point mass on a massless rigid rod in uniform gravity, without friction, for any release amplitude below 180°. K is the complete elliptic integral of the first kind.",
+  "expression": "4*sqrt(L/g)*ellipK(sin(theta0/2))",
+  "inputs": [
+    {
+      "name": "L",
+      "quantity": "pendulum length",
+      "unit": "m",
+      "range": [
+        0.001,
+        1000
+      ]
+    },
+    {
+      "name": "g",
+      "quantity": "gravitational acceleration",
+      "unit": "m/s²",
+      "range": [
+        0.1,
+        100
+      ]
+    },
+    {
+      "name": "theta0",
+      "quantity": "release amplitude",
+      "unit": "deg",
+      "range": [
+        0,
+        179
+      ]
+    }
+  ],
+  "output": {
+    "name": "T",
+    "quantity": "period",
+    "unit": "s"
+  },
+  "fixed": [
+    {
+      "name": "b",
+      "quantity": "linear drag coefficient",
+      "unit": "kg/s",
+      "value": 0
+    }
+  ],
+  "assumptions": [
+    "point mass on a massless rigid rod",
+    "no friction and no drag",
+    "uniform gravity"
+  ],
+  "tolerance": 0.000001,
+  "verification": {
+    "source": "Abramowitz & Stegun, Handbook of Mathematical Functions (1964), table 17.5: K(α) with k = sin α. With L = g, T = 4·K(sin(θ0/2)).",
+    "checks": [
+      {
+        "inputs": {
+          "L": 9.80665,
+          "g": 9.80665,
+          "theta0": 20
+        },
+        "expect": 6.3313712172,
+        "rtol": 1e-9
+      },
+      {
+        "inputs": {
+          "L": 9.80665,
+          "g": 9.80665,
+          "theta0": 60
+        },
+        "expect": 6.7430014192,
+        "rtol": 1e-9
+      },
+      {
+        "inputs": {
+          "L": 9.80665,
+          "g": 9.80665,
+          "theta0": 90
+        },
+        "expect": 7.4162987092,
+        "rtol": 1e-9
+      },
+      {
+        "inputs": {
+          "L": 9.80665,
+          "g": 9.80665,
+          "theta0": 120
+        },
+        "expect": 8.62606259,
+        "rtol": 1e-8
+      }
+    ]
+  },
+  "provenance": {
+    "source": "closed-form solution of the nonlinear pendulum equation",
+    "citation": "Abramowitz & Stegun (1964), §17.3 and table 17.5",
+    "license": "public domain (mathematical result)",
+    "curator": "Prelab demo",
+    "curated_on": "2026-10-29"
+  }
+}
