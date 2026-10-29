@@ -3,6 +3,29 @@
 How Prelab goes from one recorded example to any hypothesis the scientist types. Written against
 the current `index.html` (recorded mode) and the ideas proven in the reference project's `pipeline/`.
 
+## Status
+
+Built in `server/` ([how to run it](../server/README.md)), with two decisions that changed the plan:
+
+- **`index.html` is not modified** until that is explicitly asked for. So milestone 3 (generalising the
+  page) is done **on the server side only**: `prelab.scene/0.1`, general measures, predictions,
+  invariants and references are implemented and tested in the server, and the simulate endpoint returns
+  the scene evaluated frame by frame for a future front end. The page itself still runs its recorded demo.
+- **The AI provider is blank** until a key is chosen; a recorded provider replays the pendulum through
+  every stage, so the API is fully usable and tested without one.
+
+| Milestone | State |
+|---|---|
+| 0 · Server skeleton, `.env`, status, SSE, CORE loaded from `index.html` | done |
+| 1 · Live extract with the repair loop | done; runs on the recorded provider until a key is set |
+| 2 · Live model with think / check_model / simulate / submit_model | done; same |
+| 3 · General engine (scene, measures, predictions, invariants, references) | done server-side; page wiring waits |
+| 4 · Second domain end to end | engine proven on an RC circuit in the tests; the demo domain comes later |
+| 5 · Datasets, CSV upload, G8, live chat | done ([how cross-referencing works](datasets-and-cross-referencing.md)) |
+| 6 · Hardening: golden set, RK45, SciPy worker | not started |
+
+Sign-in is one account from `.env` (no database), as decided. Hosting comes later.
+
 ## The one-paragraph version
 
 A small **Node** server (no dependencies) serves `index.html`, holds the LLM key, and runs three AI

@@ -80,3 +80,16 @@ node test_core.cjs
 Runs the 19 self-tests in Node: parsing, unit errors caught, K(k) against the published table, the solver
 against the exact period from 1° to 90°, the 1% limit, the guards (including a paraphrased quote and a unit
 slip that must fail) and SHA-256. The same tests run in the page under **Evidence → Solver self-tests**.
+
+## Backend
+
+`server/` is the backend for the same six phases and Evidence views (Node, no dependencies, no
+database). It reads `CORE` out of `index.html` without changing it, serves the page behind a simple
+sign-in, and runs the AI stages (recorded until an AI provider is configured). See
+[server/README.md](server/README.md), the [backend plan](docs/backend-plan.md) and
+[how curated datasets and cross-referencing work](docs/datasets-and-cross-referencing.md).
+
+```bash
+cp .env.example .env
+npm start
+```
