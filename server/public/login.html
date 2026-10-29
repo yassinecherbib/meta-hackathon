@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Prelab · Sign in</title>
+<style>
+:root { --bg: #f4f6f6; --surface: #fff; --line: #d9e0e0; --fg: #142022; --muted: #5f7174; --accent: #0e6b70; --accent-ink: #fff; --bad: #b3261e; }
+@media (prefers-color-scheme: dark) { :root { --bg: #0f1415; --surface: #161d1e; --line: #2c3637; --fg: #e8eeee; --muted: #93a3a5; --accent: #4fc3c8; --accent-ink: #062022; --bad: #f2685b; color-scheme: dark; } }
+* { box-sizing: border-box; }
+body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 16px; background: var(--bg); color: var(--fg); font: 15px/1.5 "IBM Plex Sans", "Segoe UI", system-ui, sans-serif; }
+form { width: min(360px, 100%); display: grid; gap: 14px; padding: 28px; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; }
+.brand { display: flex; align-items: center; gap: 10px; }
+.mark { width: 32px; height: 32px; border-radius: 7px; background: var(--accent); color: var(--accent-ink); display: grid; place-items: center; font: 700 17px "Cambria Math", Cambria, serif; }
+h1 { margin: 0; font-size: 1.3rem; }
+label { display: grid; gap: 4px; font-size: .8rem; color: var(--muted); font-weight: 600; }
+input { font: inherit; color: inherit; padding: 9px 11px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); }
+button { font: inherit; font-weight: 600; padding: 9px; border: 0; border-radius: 8px; background: var(--accent); color: var(--accent-ink); cursor: pointer; }
+.err { color: var(--bad); font-size: .85rem; min-height: 1.2em; margin: 0; }
+</style>
+</head>
+<body>
+<form id="f" method="post" action="/api/login">
+  <div class="brand"><span class="mark">∂</span><h1>Prelab</h1></div>
+  <label>Username <input name="username" autocomplete="username" required autofocus></label>
+  <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
+  <input type="hidden" name="form" value="1">
+  <button type="submit">Sign in</button>
+  <p class="err" id="err" role="alert"></p>
+</form>
+<script>
+document.getElementById("f").addEventListener("submit", async e => {
+  e.preventDefault();
+  const d = Object.fromEntries(new FormData(e.target)); delete d.form;
+  const r = await fetch("/api/login", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(d) });
+  if (r.ok) location.href = "/"; else document.getElementById("err").textContent = (await r.json()).error || "Sign-in failed";
+});
+</script>
+</body>
+</html>

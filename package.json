@@ -1,0 +1,12 @@
+{
+  "name": "prelab",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Simulate a scientific hypothesis before the experiment",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "start": "node server/server.mjs",
+    "test": "node test_core.cjs && node --test server/test/*.test.mjs",
+    "dataset:add": "node server/tools/dataset-add.mjs"
+  }
+}

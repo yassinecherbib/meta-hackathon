@@ -115,7 +115,6 @@ const SHAPES = {
   spring: { from: "pair:L", to: "pair:L" }, trace: { at: "pair:L" }, label: { at: "pair:L" },
   gauge: { value: "any", min: "same", max: "same" }, bar: { value: "any", min: "same", max: "same" }, fill: { value: "1" }, heat: { value: "any", min: "same", max: "same" }
 };
-const isZero = ast => ast.k === "num" && ast.v === 0 || (ast.k === "neg" || ast.k === "par") && isZero(ast.a);
 export function guardScene(ex, scene, dimOf = dimOfFactory(ex)) {
   const g = { id: "G7", name: "The scene is drawable and traceable", how: "Every scene object has a known shape and parseable expressions over defined symbols; coordinates are lengths; every object a variable points to exists.", ok: false, detail: "" };
   if (!scene) { g.skip = true; g.ok = true; g.detail = "No scene yet"; return g; }
@@ -123,7 +122,7 @@ export function guardScene(ex, scene, dimOf = dimOfFactory(ex)) {
   if (!Array.isArray(scene.objects)) errs.push("scene.objects must be a list");
   for (const [field, src] of [["frame.width", scene.frame && scene.frame.width], ...((scene.frame && scene.frame.center) || []).map(s => ["frame.center", s])]) {
     if (src == null) { errs.push(`${field} is required`); continue; }
-    const p = parsed(src), e = []; const d = p.ast && !isZero(p.ast) && dims(p.ast, dimOf, e);
+    const p = parsed(src), e = []; const d = p.ast && CORE.symbols(p.ast).size && dims(p.ast, dimOf, e);
     if (p.error) errs.push(`${field}: ${p.error}`); else if (d && !dimEq(d, LENGTH)) errs.push(`${field} must be a length, got ${dimStr(d)}`); e.forEach(x => errs.push(`${field}: ${x}`));
   }
   for (const o of scene.objects || []) {
@@ -135,7 +134,7 @@ export function guardScene(ex, scene, dimOf = dimOfFactory(ex)) {
       const parts = want.startsWith("pair:") ? (Array.isArray(o[field]) && o[field].length === 2 ? o[field] : (errs.push(`${o.id}.${field} must be [x, y]`), [])) : [o[field]];
       for (const src of parts) {
         const p = parsed(src); if (p.error) { errs.push(`${o.id}.${field}: ${p.error}`); continue; }
-        if (isZero(p.ast)) continue; // a literal 0 has every dimension
+        if (!CORE.symbols(p.ast).size && want !== "1") continue; // a constant like 0 or 0.02 is in scene units (metres)
         const e = [], d = dims(p.ast, dimOf, e); e.forEach(x => errs.push(`${o.id}.${field}: ${x}`)); if (!d) continue;
         const need = want.replace("pair:", "");
         if (need === "L" && !dimEq(d, LENGTH)) errs.push(`${o.id}.${field} must be a length, got ${dimStr(d)}`);
